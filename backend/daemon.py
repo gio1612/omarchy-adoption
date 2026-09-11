@@ -47,6 +47,13 @@ SLUG = "omarchy-adoption-tracker"
 
 FLUSH_INTERVAL_S = 2.0
 
+# Backoff for re-fetching the keybind allowlist after `hyprctl binds -j`
+# failed or reported nothing. Tuned for the login race: Hyprland answers on
+# socket2 before it has finished parsing bindings.lua, so the first attempt
+# can legitimately come back empty. Spans ~45s in total, which comfortably
+# covers a cold boot without hammering hyprctl.
+ALLOWLIST_RETRY_DELAYS_S = (1.0, 3.0, 10.0, 30.0)
+
 # How often the retention sweep is *considered*. Storage.prune_if_due() is
 # the real gate -- it runs at most once per local day -- so this only needs
 # to be frequent enough that a machine left on across midnight still sweeps.
@@ -117,6 +124,9 @@ class Daemon:
         self.app_launch_attributor = AppLaunchAttributor()
         self.clients: dict[asyncio.StreamWriter, _Client] = {}
         self._client_tasks: set[asyncio.Task] = set()
+        # Background re-fetch of the keybind allowlist; see
+        # _schedule_allowlist_retry. At most one in flight at a time.
+        self._allowlist_retry_task: asyncio.Task | None = None
         # Audited input activity lives in a bounded in-memory ring that the
         # panel can read via `get_log` while logging is enabled -- never
         # persisted, and only logged when logging_enabled is on.
@@ -180,18 +190,71 @@ class Daemon:
         self.storage.queue_cheatsheet_invocation(wall_ts)
 
     async def _refresh_allowlist(self) -> None:
+        """Reloads the keybind allowlists, retrying in the background if the
+        answer is unusable.
+
+        Called on socket2 connect and on every `configreloaded>>`. Both are
+        races: at login this daemon starts before Hyprland has parsed
+        bindings.lua, and a `hyprctl reload` (Omarchy's theme switcher issues
+        one) can be answered while Hyprland is between bind registrations. In
+        either case `hyprctl binds -j` legitimately reports zero binds. That
+        used to be installed as the live allowlist, after which every
+        keyboard nav combo matched nothing and the split read as ~0% keyboard
+        until the next reload happened to land on a good answer -- silently,
+        with no log line. Now an empty answer never overwrites a populated
+        allowlist, and an empty one is retried instead of accepted."""
+        if not await self._try_refresh_allowlist():
+            self._schedule_allowlist_retry()
+
+    async def _try_refresh_allowlist(self) -> bool:
+        """One attempt. Returns True only if a usable allowlist was installed."""
         try:
             allowlists = await fetch_keybind_allowlists()
         except (TimeoutError, OSError) as exc:
-            log.warning("keybind allowlist refresh failed: %s", exc)
-            return
+            log.warning("keybind allowlist refresh failed (%s); keeping the "
+                        "previous %d bind(s)", exc, self.nav_matcher.bind_count)
+            return False
+        if not any(allowlists.values()):
+            log.warning("hyprctl binds -j reported no binds at all; keeping the "
+                        "previous %d bind(s) rather than disabling keyboard-nav "
+                        "attribution", self.nav_matcher.bind_count)
+            return False
         self.nav_matcher.update_allowlist(allowlists["nav"])
         self.nav_matcher.update_app_launch_allowlist(allowlists["app_launch"])
         self.nav_matcher.update_panel_launch_allowlist(allowlists["panel_launch"])
         self.nav_matcher.update_cheatsheet_allowlist(allowlists["cheatsheet"])
-        log.debug("allowlists: nav=%d app=%d panel=%d cheatsheet=%d",
-                  *(len(allowlists[k]) for k in
-                    ("nav", "app_launch", "panel_launch", "cheatsheet")))
+        # info, not debug: an allowlist that silently went empty was invisible
+        # in the journal for a whole session. This runs once per config
+        # reload, so it costs nothing to say out loud.
+        log.info("allowlists: nav=%d app=%d panel=%d cheatsheet=%d",
+                 *(len(allowlists[k]) for k in
+                   ("nav", "app_launch", "panel_launch", "cheatsheet")))
+        return True
+
+    def _schedule_allowlist_retry(self) -> None:
+        """Retries out-of-band. _refresh_allowlist is awaited from the
+        Hyprland read loop *before* it starts reading, so sleeping inline
+        would delay every nav event behind it -- and nav attribution is
+        timing-correlated, so a late read is a wrong read."""
+        task = self._allowlist_retry_task
+        if task is not None and not task.done():
+            return
+        self._allowlist_retry_task = asyncio.create_task(
+            self._retry_allowlist(), name="allowlist-retry")
+
+    async def _retry_allowlist(self) -> None:
+        for delay in ALLOWLIST_RETRY_DELAYS_S:
+            await asyncio.sleep(delay)
+            if self._stopping:
+                return
+            if await self._try_refresh_allowlist():
+                return
+        if self.nav_matcher.bind_count == 0:
+            log.error("no keybinds loaded after %d attempts -- keyboard "
+                      "navigation cannot be attributed and the split will read "
+                      "as ~0%% keyboard. Reload your Hyprland config "
+                      "(hyprctl reload) to retry.",
+                      len(ALLOWLIST_RETRY_DELAYS_S) + 1)
 
     # ------------------------------------------------------------- periodic
 
@@ -401,6 +464,12 @@ class Daemon:
         # 3. stop the producers.
         self.evdev_source.stop()
         self.hypr_client.stop()
+        # Not in `tasks`: it is created on demand by a config reload, so it
+        # has to be cancelled explicitly or it outlives the event loop.
+        if self._allowlist_retry_task is not None:
+            self._allowlist_retry_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._allowlist_retry_task
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

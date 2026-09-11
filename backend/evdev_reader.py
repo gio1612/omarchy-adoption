@@ -258,7 +258,14 @@ class EvdevSource:
                 continue
             try:
                 device = evdev.InputDevice(path)
-                capabilities = device.capabilities()
+                # absinfo=False matters: the default capabilities() reports
+                # EV_ABS as a list of (code, AbsInfo) *tuples*, so testing
+                # `ABS_MT_POSITION_X in capabilities[EV_ABS]` is always
+                # False and no device was ever enrolled as a trackpad --
+                # TrackpadScrollDetector only ever ran in its unit tests, and
+                # two-finger scrolls were silently missing from the split.
+                # Without absinfo the value is a plain list of codes.
+                capabilities = device.capabilities(absinfo=False)
                 name = device.name
             except OSError:
                 continue
@@ -267,8 +274,7 @@ class EvdevSource:
                 continue
             keys = capabilities.get(e.EV_KEY, ())
             is_keyboard = all(code in keys for code in _KEYBOARD_PROBE_KEYS)
-            has_mt = (e.EV_ABS in capabilities and
-                      _ABS_MT_POSITION_X in capabilities.get(e.EV_ABS, {}))
+            has_mt = _ABS_MT_POSITION_X in capabilities.get(e.EV_ABS, ())
             found.append((path, device, has_mt, is_keyboard, name))
         return found
 

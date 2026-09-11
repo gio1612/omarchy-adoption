@@ -114,8 +114,17 @@ async def fetch_keybind_allowlists(
         timeout_s: float = HYPRCTL_TIMEOUT_S) -> dict[str, set[tuple[int, str]]]:
     """Runs `hyprctl binds -j` once and returns all four live allowlists
     (nav / app-launch / panel-launch / cheatsheet), each a set of
-    (modmask, KEY) pairs. Raises OSError if hyprctl is missing, or
-    asyncio.TimeoutError if it does not answer in time."""
+    (modmask, KEY) pairs. Raises OSError if hyprctl is missing or fails, or
+    asyncio.TimeoutError if it does not answer in time.
+
+    A *failure* must never be indistinguishable from "this user has no
+    binds". hyprctl reports a bad/stale instance signature by printing
+    "Couldn't connect to .../.socket.sock. (4)" -- on **stdout** -- and
+    exiting 4. Feeding that straight to parse_binds_json yields four empty
+    sets, which the caller would then install as the live allowlist, and
+    keyboard-nav attribution silently dies until the next config reload. So
+    the exit code and the JSON shape are both checked here, and anything
+    unexpected is raised rather than parsed into emptiness."""
     proc = await asyncio.create_subprocess_exec(
         "hyprctl", "binds", "-j",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -126,7 +135,20 @@ async def fetch_keybind_allowlists(
             proc.kill()
         await proc.wait()
         raise
-    return parse_binds_json(stdout.decode("utf-8", errors="replace"))
+    text = stdout.decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise OSError(
+            f"hyprctl binds -j exited {proc.returncode}: {text.strip()[:120]!r}")
+    try:
+        binds = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise OSError(
+            f"hyprctl binds -j returned non-JSON output: {text.strip()[:120]!r}"
+        ) from exc
+    if not isinstance(binds, list):
+        raise OSError(
+            f"hyprctl binds -j returned {type(binds).__name__}, expected a list")
+    return _allowlists_from_binds(binds)
 
 
 def parse_binds_json(raw: str) -> dict[str, set[tuple[int, str]]]:
@@ -134,15 +156,24 @@ def parse_binds_json(raw: str) -> dict[str, set[tuple[int, str]]]:
     "cheatsheet": ...}, each a set of (modmask, KEY) pairs. Breaking
     return-type change from the previous bare-set return -- update callers
     (daemon.py) and tests/test_keybinds.py accordingly."""
-    result: dict[str, set[tuple[int, str]]] = {
-        "nav": set(), "app_launch": set(), "panel_launch": set(),
-        "cheatsheet": set()}
     try:
         binds = json.loads(raw)
     except json.JSONDecodeError:
-        return result
+        binds = None
     if not isinstance(binds, list):
-        return result
+        return {"nav": set(), "app_launch": set(), "panel_launch": set(),
+                "cheatsheet": set()}
+    return _allowlists_from_binds(binds)
+
+
+def _allowlists_from_binds(
+        binds: list) -> dict[str, set[tuple[int, str]]]:
+    """Shared core of parse_binds_json and fetch_keybind_allowlists, taking
+    the already-decoded bind list so the strict fetch path does not have to
+    parse the same JSON twice."""
+    result: dict[str, set[tuple[int, str]]] = {
+        "nav": set(), "app_launch": set(), "panel_launch": set(),
+        "cheatsheet": set()}
 
     # Keyless __lua nav binds (Omarchy's workspace digits come through as
     # `code:N`, which `hyprctl binds -j` reports with an empty key). Their
@@ -227,6 +258,23 @@ class NavComboMatcher:
         self._held_ctrl = False
         self._held_alt = False
         self._held_super = False
+
+    @property
+    def bind_counts(self) -> dict[str, int]:
+        """Sizes of the four live allowlists. Exposed so the daemon can log
+        what it actually loaded, and refuse to replace a populated allowlist
+        with an empty one -- an empty allowlist matches nothing, so it is
+        indistinguishable at runtime from a keyboard nobody navigates with."""
+        return {
+            "nav": len(self._allowlist),
+            "app_launch": len(self._app_launch_allowlist),
+            "panel_launch": len(self._panel_launch_allowlist),
+            "cheatsheet": len(self._cheatsheet_allowlist),
+        }
+
+    @property
+    def bind_count(self) -> int:
+        return sum(self.bind_counts.values())
 
     def update_allowlist(self, allowlist: set[tuple[int, str]]) -> None:
         self._allowlist = {(mask, key.upper()) for mask, key in allowlist}

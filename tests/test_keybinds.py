@@ -1,5 +1,8 @@
+import asyncio
 import json
 
+import keybinds
+import pytest
 from evdev import ecodes as e
 from keybinds import NavComboMatcher, parse_binds_json
 
@@ -242,3 +245,77 @@ def test_matcher_cheatsheet_channel_is_independent_from_others():
     assert matcher.matches_cheatsheet(e.KEY_LEFT) is False
     assert matcher.matches_cheatsheet(e.KEY_SPACE) is False
     assert matcher.matches(e.KEY_K) is False
+
+
+# ---------------------------------------------------------------------------
+# A failed hyprctl must not look like "this user has no binds"
+# ---------------------------------------------------------------------------
+
+class _FakeProc:
+    """Stands in for the `hyprctl binds -j` subprocess."""
+
+    def __init__(self, stdout: bytes, returncode: int = 0):
+        self._stdout = stdout
+        self.returncode = returncode
+
+    async def communicate(self):
+        return self._stdout, b""
+
+
+def _patch_hyprctl(monkeypatch, stdout: bytes, returncode: int = 0):
+    async def fake_exec(*args, **kwargs):
+        return _FakeProc(stdout, returncode)
+    monkeypatch.setattr(keybinds.asyncio, "create_subprocess_exec", fake_exec)
+
+
+def test_fetch_raises_when_hyprctl_exits_nonzero(monkeypatch):
+    """Regression: hyprctl prints its connection error on STDOUT and exits 4.
+    That used to be parsed into four empty allowlists and installed as the
+    live one, silently killing keyboard-nav attribution for the session."""
+    _patch_hyprctl(
+        monkeypatch,
+        b"Couldn't connect to /run/user/1000/hypr/bogus/.socket.sock. (4)\n",
+        returncode=4)
+    with pytest.raises(OSError, match="exited 4"):
+        asyncio.run(keybinds.fetch_keybind_allowlists())
+
+
+def test_fetch_raises_on_non_json_output(monkeypatch):
+    _patch_hyprctl(monkeypatch, b"not json at all", returncode=0)
+    with pytest.raises(OSError, match="non-JSON"):
+        asyncio.run(keybinds.fetch_keybind_allowlists())
+
+
+def test_fetch_raises_when_output_is_not_a_list(monkeypatch):
+    _patch_hyprctl(monkeypatch, b'{"not": "a list"}', returncode=0)
+    with pytest.raises(OSError, match="expected a list"):
+        asyncio.run(keybinds.fetch_keybind_allowlists())
+
+
+def test_fetch_parses_a_good_answer(monkeypatch):
+    _patch_hyprctl(monkeypatch, json.dumps([
+        bind(key="LEFT", description="Focus on left window"),
+        bind(key="RETURN", description="Terminal"),
+    ]).encode())
+    allow = asyncio.run(keybinds.fetch_keybind_allowlists())
+    assert allow["nav"] == {(64, "LEFT")}
+    assert allow["app_launch"] == {(64, "RETURN")}
+
+
+def test_fetch_accepts_a_genuinely_empty_bind_list(monkeypatch):
+    """An empty *list* is a valid answer, distinct from a failure -- the
+    caller decides whether to install it, not this function."""
+    _patch_hyprctl(monkeypatch, b"[]")
+    allow = asyncio.run(keybinds.fetch_keybind_allowlists())
+    assert allow == {"nav": set(), "app_launch": set(),
+                     "panel_launch": set(), "cheatsheet": set()}
+
+
+def test_bind_counts_reports_each_allowlist():
+    m = NavComboMatcher()
+    assert m.bind_count == 0
+    m.update_allowlist({(64, "LEFT"), (64, "RIGHT")})
+    m.update_cheatsheet_allowlist({(64, "K")})
+    assert m.bind_counts == {"nav": 2, "app_launch": 0,
+                             "panel_launch": 0, "cheatsheet": 1}
+    assert m.bind_count == 3

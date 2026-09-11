@@ -329,3 +329,89 @@ def test_keyboard_probe_keys_are_real_codes():
         assert isinstance(code, int) and code > 0
     assert e.KEY_A in mod._KEYBOARD_PROBE_KEYS
     assert e.KEY_SPACE in mod._KEYBOARD_PROBE_KEYS
+
+
+# ---------------------------------------------------------------------------
+# _discover must actually recognise a real trackpad
+# ---------------------------------------------------------------------------
+
+class _FakeDevice:
+    """Stands in for evdev.InputDevice with a fixed capability map."""
+
+    def __init__(self, name, capabilities):
+        self.name = name
+        self._capabilities = capabilities
+        self.closed = False
+
+    def capabilities(self, absinfo=True):
+        if absinfo:
+            # What python-evdev really returns by default: EV_ABS as a list
+            # of (code, AbsInfo) tuples, not bare codes.
+            return {t: ([(c, object()) for c in codes] if t == e.EV_ABS else codes)
+                    for t, codes in self._capabilities.items()}
+        return self._capabilities
+
+    def close(self):
+        self.closed = True
+
+
+_TOUCHPAD_CAPS = {
+    e.EV_KEY: [e.BTN_LEFT, e.BTN_TOUCH, e.BTN_TOOL_DOUBLETAP],
+    e.EV_ABS: [e.ABS_X, e.ABS_Y, mod._ABS_MT_SLOT,
+               mod._ABS_MT_POSITION_X, mod._ABS_MT_POSITION_Y,
+               mod._ABS_MT_TRACKING_ID],
+}
+_KEYBOARD_CAPS = {e.EV_KEY: [e.KEY_A, e.KEY_S, e.KEY_SPACE, e.KEY_LEFTMETA]}
+_MOUSE_CAPS = {e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT], e.EV_REL: [e.REL_X, e.REL_Y]}
+
+
+def _discover_with(monkeypatch, devices):
+    """Runs EvdevSource._discover against a fake /dev/input population."""
+    source, _ = make_source()
+    paths = sorted(devices)
+    monkeypatch.setattr(mod.glob, "glob", lambda pattern: list(paths))
+    monkeypatch.setattr(mod.evdev, "list_devices", lambda: list(paths))
+    monkeypatch.setattr(mod.evdev, "InputDevice", lambda path: devices[path])
+    return source, source._discover()
+
+
+def test_discover_enrolls_a_multitouch_trackpad(monkeypatch):
+    """Regression: capabilities() reports EV_ABS as (code, AbsInfo) tuples,
+    so `_ABS_MT_POSITION_X in capabilities[EV_ABS]` was ALWAYS False. No
+    device was ever registered as a trackpad in production and two-finger
+    scrolls never reached the keyboard/mouse split -- TrackpadScrollDetector
+    only ever ran in these unit tests."""
+    devices = {
+        "/dev/input/event0": _FakeDevice("Touchpad", _TOUCHPAD_CAPS),
+        "/dev/input/event1": _FakeDevice("Keyboard", _KEYBOARD_CAPS),
+        "/dev/input/event2": _FakeDevice("Mouse", _MOUSE_CAPS),
+    }
+    _, found = _discover_with(monkeypatch, devices)
+    by_path = {path: (is_trackpad, is_keyboard)
+               for path, _dev, is_trackpad, is_keyboard, _name in found}
+
+    assert by_path["/dev/input/event0"] == (True, False)   # trackpad
+    assert by_path["/dev/input/event1"] == (False, True)   # keyboard
+    assert by_path["/dev/input/event2"] == (False, False)  # plain mouse
+
+
+def test_discovered_trackpad_then_reports_scrolls(monkeypatch):
+    """End-to-end: what _discover flags as a trackpad must actually produce
+    mouse activity when two fingers scroll on it."""
+    devices = {"/dev/input/event0": _FakeDevice("Touchpad", _TOUCHPAD_CAPS)}
+    source, found = _discover_with(monkeypatch, devices)
+    path, _dev, is_trackpad, _is_kbd, _name = found[0]
+    assert is_trackpad
+    source.register_trackpad(path)   # what EvdevSource.run does for a hit
+
+    calls = []
+    source._on_mouse_activity = calls.append
+    _two_finger_scroll(source, path)
+    assert calls, "a two-finger scroll on a discovered trackpad counted nothing"
+
+
+def test_discover_skips_devices_with_neither_keys_nor_rel(monkeypatch):
+    devices = {"/dev/input/event0": _FakeDevice("HDMI audio", {})}
+    _, found = _discover_with(monkeypatch, devices)
+    assert found == []
+    assert devices["/dev/input/event0"].closed

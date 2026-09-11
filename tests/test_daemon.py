@@ -7,6 +7,7 @@ for. Both are regression-tested here.
 """
 
 import asyncio
+import contextlib
 import json
 
 import daemon as mod
@@ -212,3 +213,111 @@ def test_pushed_stats_carry_input_health(tracker):
     asyncio.run(scenario())
     pushed = writer.messages("event")[-1]
     assert "input_health" in pushed["state"]
+
+
+# ---------------------------------------------------------------------------
+# An empty keybind allowlist must never overwrite a good one
+# ---------------------------------------------------------------------------
+
+def _fake_fetch(monkeypatch, result=None, exc=None):
+    """Replaces the hyprctl round-trip; counts how often it was called."""
+    calls = []
+
+    async def fetch(*args, **kwargs):
+        calls.append(True)
+        if exc is not None:
+            raise exc
+        return result
+    monkeypatch.setattr(mod, "fetch_keybind_allowlists", fetch)
+    return calls
+
+
+def _cancel_retry(tracker):
+    """Stops any scheduled background retry so a test does not leak it.
+    Tolerates there being none, so an assertion below reports the real
+    invariant instead of an AttributeError from cleanup."""
+    tracker._stopping = True
+    task = tracker._allowlist_retry_task
+    if task is not None:
+        task.cancel()
+
+
+_GOOD = {"nav": {(64, "LEFT")}, "app_launch": {(64, "RETURN")},
+         "panel_launch": {(64, "SPACE")}, "cheatsheet": {(64, "K")}}
+_EMPTY = {"nav": set(), "app_launch": set(),
+          "panel_launch": set(), "cheatsheet": set()}
+
+
+def test_refresh_installs_a_good_allowlist(tracker, monkeypatch):
+    _fake_fetch(monkeypatch, result=_GOOD)
+    asyncio.run(tracker._refresh_allowlist())
+    assert tracker.nav_matcher.bind_counts == {
+        "nav": 1, "app_launch": 1, "panel_launch": 1, "cheatsheet": 1}
+
+
+def test_empty_fetch_does_not_wipe_a_populated_allowlist(tracker, monkeypatch):
+    """Regression: `hyprctl reload` (Omarchy's theme switcher issues one) can
+    be answered mid-reload with zero binds. Installing that emptied every
+    allowlist, so keyboard-nav attribution silently reported ~0% keyboard for
+    the rest of the session."""
+    _fake_fetch(monkeypatch, result=_GOOD)
+    asyncio.run(tracker._refresh_allowlist())
+
+    async def scenario():
+        _fake_fetch(monkeypatch, result=_EMPTY)
+        await tracker._refresh_allowlist()
+        _cancel_retry(tracker)
+    asyncio.run(scenario())
+
+    assert tracker.nav_matcher.bind_count == 4
+    assert tracker.nav_matcher.bind_counts["cheatsheet"] == 1
+
+
+def test_failed_fetch_does_not_wipe_a_populated_allowlist(tracker, monkeypatch):
+    _fake_fetch(monkeypatch, result=_GOOD)
+    asyncio.run(tracker._refresh_allowlist())
+
+    async def scenario():
+        _fake_fetch(monkeypatch, exc=OSError("hyprctl binds -j exited 4"))
+        await tracker._refresh_allowlist()
+        _cancel_retry(tracker)
+    asyncio.run(scenario())
+
+    assert tracker.nav_matcher.bind_count == 4
+
+
+def test_empty_fetch_at_startup_is_retried(tracker, monkeypatch):
+    """The login race: the daemon reaches socket2 before Hyprland has parsed
+    bindings.lua, so the first answer is legitimately empty. It must retry
+    rather than run the whole session with nothing to match against."""
+    monkeypatch.setattr(mod, "ALLOWLIST_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    answers = [_EMPTY, _EMPTY, _GOOD]
+
+    async def fetch(*args, **kwargs):
+        return answers.pop(0)
+    monkeypatch.setattr(mod, "fetch_keybind_allowlists", fetch)
+
+    async def scenario():
+        await tracker._refresh_allowlist()
+        assert tracker.nav_matcher.bind_count == 0   # nothing usable yet
+        await tracker._allowlist_retry_task           # let the backoff run
+    asyncio.run(scenario())
+
+    assert tracker.nav_matcher.bind_count == 4
+    assert answers == []
+
+
+def test_retry_is_not_scheduled_twice_concurrently(tracker, monkeypatch):
+    monkeypatch.setattr(mod, "ALLOWLIST_RETRY_DELAYS_S", (0.05,))
+    _fake_fetch(monkeypatch, result=_EMPTY)
+
+    async def scenario():
+        await tracker._refresh_allowlist()
+        first = tracker._allowlist_retry_task
+        await tracker._refresh_allowlist()
+        assert tracker._allowlist_retry_task is first
+        tracker._stopping = True
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+    asyncio.run(scenario())
