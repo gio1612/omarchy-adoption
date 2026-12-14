@@ -27,6 +27,31 @@ def test_plain_hyprland_dispatcher_still_matches():
     assert (64, "LEFT") in allow
 
 
+def test_new_hyprland_lua_dispatcher_forms_match_on_description():
+    # Newer Hyprland reports lua binds as "HL.Dispatcher(<name>)" or
+    # "function: 0x..." instead of "__lua".
+    result = parse([
+        bind(dispatcher="HL.Dispatcher(focus)", key="LEFT",
+             description="Focus on left window"),
+        bind(dispatcher="HL.Dispatcher(cycle_next)", modmask=8, key="TAB",
+             description="Focus on next window"),
+        bind(dispatcher="function: 0x56178109a140", key="",
+             description="Switch to workspace 3"),
+        bind(dispatcher="function: 0x561780a3dc20", key="RETURN",
+             description="Terminal"),
+        bind(dispatcher="HL.Dispatcher(global)", key="SPACE",
+             description="Omarchy menu"),
+        bind(dispatcher="HL.Dispatcher(exec_cmd)", key="K",
+             description="Keybindings"),
+        bind(dispatcher="HL.Dispatcher(exec_cmd)", key="L",
+             description="Cycle workspace layout"),
+    ])
+    assert result["nav"] == {(64, "LEFT"), (8, "TAB"), (64, "3")}
+    assert result["app_launch"] == {(64, "RETURN")}
+    assert result["panel_launch"] == {(64, "SPACE")}
+    assert result["cheatsheet"] == {(64, "K")}
+
+
 def test_omarchy_lua_nav_description_matches():
     allow = parse_nav([
         bind(description="Focus on left window"),

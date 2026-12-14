@@ -11,6 +11,11 @@ the human-readable `description` field instead, which Omarchy populates with
 phrases like "Focus on left window". A __lua bind whose description matches no
 pattern is simply not allowlisted -- it falls back to "unattributed" rather
 than guessing.
+
+Newer Hyprland builds no longer say `__lua`: a lua bind reports either
+"HL.Dispatcher(<name>)" (e.g. "HL.Dispatcher(focus)", with lua-API names that
+differ from the classic dispatchers) or "function: 0x..." for a lua closure.
+All three forms are treated alike -- matched on description.
 """
 
 from __future__ import annotations
@@ -29,6 +34,12 @@ NAV_DISPATCHERS = frozenset({
 })
 
 LUA_DISPATCHER = "__lua"
+
+
+def _is_lua_dispatcher(dispatcher: str) -> bool:
+    return (dispatcher == LUA_DISPATCHER
+            or dispatcher.startswith("HL.Dispatcher(")
+            or dispatcher.startswith("function:"))
 
 # Description phrases used by Omarchy's own bindings.lua for nav dispatchers.
 # Kept anchored and narrow: a false "nav" here would misattribute real typing,
@@ -185,6 +196,7 @@ def _allowlists_from_binds(
         if not isinstance(bind, dict):
             continue
         dispatcher = str(bind.get("dispatcher", ""))
+        is_lua = _is_lua_dispatcher(dispatcher)
         key = str(bind.get("key", "")).strip()
         description = str(bind.get("description") or "").strip()
         try:
@@ -195,19 +207,18 @@ def _allowlists_from_binds(
             continue  # an un-modified bind can't be distinguished from typing
 
         if not key:
-            if dispatcher == LUA_DISPATCHER and modmask and \
-                    (match := _workspace_number(description)):
+            if is_lua and (match := _workspace_number(description)):
                 keyless_workspace_binds.append((modmask, match))
             continue
 
         combo = (modmask, key.upper())
-        if dispatcher in NAV_DISPATCHERS or (dispatcher == LUA_DISPATCHER and _is_nav_description(description)):
+        if dispatcher in NAV_DISPATCHERS or (is_lua and _is_nav_description(description)):
             result["nav"].add(combo)
-        elif dispatcher == LUA_DISPATCHER and description in APP_LAUNCH_DESCRIPTIONS:
+        elif is_lua and description in APP_LAUNCH_DESCRIPTIONS:
             result["app_launch"].add(combo)
-        elif dispatcher == LUA_DISPATCHER and description in PANEL_LAUNCH_DESCRIPTIONS:
+        elif is_lua and description in PANEL_LAUNCH_DESCRIPTIONS:
             result["panel_launch"].add(combo)
-        elif dispatcher == LUA_DISPATCHER and description in CHEATSHEET_DESCRIPTIONS:
+        elif is_lua and description in CHEATSHEET_DESCRIPTIONS:
             result["cheatsheet"].add(combo)
         # first match wins, checked nav -> app_launch -> panel_launch ->
         # cheatsheet; defensive only -- the four sources are disjoint by
