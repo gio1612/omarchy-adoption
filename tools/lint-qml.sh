@@ -83,6 +83,40 @@ FATAL_RE='\[(missing-property|missing-type|missing-enum)\]|^Error:'
 #   * Quickshell's own C++ types are not introspectable from qmllint.
 IGNORE_RE='not found on type "QObject"|Unqualified access|inheritance cycle|Type BarWidget is used but it is not resolved|Quickshell|QLocalSocket'
 
+# Lines inside the body of an element whose type qmllint could not resolve.
+#
+# A CI runner has no Quickshell, so `Socket`, `SplitParser`, `PanelWindow`...
+# are unresolved there. Newer qmllint (6.10+) then reports every property set
+# on them as `missing-property`, which is a consequence of the missing type,
+# not a defect in this plugin. Those -- and only those, on the unresolved
+# element's own lines -- are demoted to advisory; a missing property on a
+# resolved type, including a child nested inside the unresolved one, still
+# fails the build.
+unresolved_body_lines() {
+  local file=$1 raw=$2 starts
+  starts=$(echo "$raw" \
+    | grep -E 'was not found\. Did you add all imports|is used but it is not resolved' \
+    | sed -E 's/^[^:]+: [^:]+:([0-9]+):.*/\1/' | sort -un | tr '\n' ' ')
+  [[ -z $starts ]] && return
+  awk -v starts="$starts" '
+    BEGIN { n = split(starts, s, " "); for (i = 1; i <= n; i++) open_at[s[i]] = 1 }
+    {
+      if (open_at[NR]) depth[++top] = 0
+      if (!top) next
+      # Only the element'"'"'s own properties: a nested child of a resolved type
+      # (depth > 1) is still checked.
+      if (depth[top] <= 1) print NR
+      line = $0
+      gsub(/"([^"\\]|\\.)*"/, "", line)   # braces inside strings do not count
+      sub(/\/\/.*/, "", line)
+      for (i = 1; i <= length(line) && top; i++) {
+        c = substr(line, i, 1)
+        if (c == "{") depth[top]++
+        else if (c == "}" && --depth[top] == 0) top--
+      }
+    }' "$file"
+}
+
 status=0
 advisory=0
 shopt -s nullglob
@@ -98,6 +132,17 @@ for f in "${files[@]}"; do
   [[ -z $raw ]] && continue
 
   fatal=$(echo "$raw" | grep -E "$FATAL_RE")
+  demoted=
+  blind=$(unresolved_body_lines "$f" "$raw")
+  if [[ -n $fatal && -n $blind ]]; then
+    split=$(echo "$fatal" | awk -v blind="$blind" '
+      BEGIN { n = split(blind, b, "\n"); for (i = 1; i <= n; i++) skip[b[i]] = 1 }
+      { split($0, part, ":") }
+      /\[missing-property\]/ && skip[part[3]] { print "D" $0; next }
+      { print "F" $0 }')
+    fatal=$(echo "$split" | sed -n 's/^F//p')
+    demoted=$(echo "$split" | sed -n 's/^D//p')
+  fi
   if [[ -n $fatal ]]; then
     echo "FAIL $(basename "$f")"
     echo "$fatal" | sed 's/^/     /'
@@ -105,6 +150,7 @@ for f in "${files[@]}"; do
   fi
 
   rest=$(echo "$raw" | grep -Ev "$FATAL_RE")
+  rest=$(printf '%s\n%s' "$demoted" "$rest" | sed '/^$/d')
   if [[ -n $rest ]]; then
     advisory=$((advisory + $(echo "$rest" | wc -l)))
     echo "note $(basename "$f")"
