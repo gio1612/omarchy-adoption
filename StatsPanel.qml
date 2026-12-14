@@ -83,6 +83,18 @@ Panel {
   KeyboardPanel {
     id: keyboardPanel
     anchorItem: root.anchorItem
+    // `owner` is not optional, despite its "property var owner: null" default.
+    // KeyboardPanel.close() -- reached by an outside click, and by the bar
+    // handing the popout to another widget -- does `root.open = false` when it
+    // has no owner, and that ASSIGNMENT destroys the `open: root.opened`
+    // binding below. The panel then never reopens, however often `opened`
+    // flips, until the shell restarts. With an owner, close() delegates to
+    // Panel.close() -> PanelController.hide() and the binding survives.
+    //
+    // It also makes `coordinatorKey` the Panel rather than this window, so
+    // Bar.requestPopout finds the closeForPopoutSwitch() Panel provides
+    // instead of falling through to the binding-breaking close().
+    owner: root
     bar: root.bar
     open: root.opened
     contentWidth: fittedContentWidth(Style.space(300))
