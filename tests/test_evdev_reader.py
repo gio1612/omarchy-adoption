@@ -1,4 +1,5 @@
 import evdev_reader as mod
+import pytest
 from evdev import ecodes as e
 from evdev_reader import EvdevSource
 from keybinds import NavComboMatcher
@@ -338,10 +339,12 @@ def test_keyboard_probe_keys_are_real_codes():
 class _FakeDevice:
     """Stands in for evdev.InputDevice with a fixed capability map."""
 
-    def __init__(self, name, capabilities):
+    def __init__(self, name, capabilities, input_props=None):
         self.name = name
         self._capabilities = capabilities
         self.closed = False
+        if input_props is not None:
+            self.input_props = lambda: list(input_props)
 
     def capabilities(self, absinfo=True):
         if absinfo:
@@ -355,12 +358,16 @@ class _FakeDevice:
         self.closed = True
 
 
+_MT_AXES = [e.ABS_X, e.ABS_Y, mod._ABS_MT_SLOT,
+            mod._ABS_MT_POSITION_X, mod._ABS_MT_POSITION_Y,
+            mod._ABS_MT_TRACKING_ID]
+# A real touchpad advertises its finger-count tools (BTN_TOOL_FINGER, ...);
+# a touchscreen reports BTN_TOUCH alone.
 _TOUCHPAD_CAPS = {
-    e.EV_KEY: [e.BTN_LEFT, e.BTN_TOUCH, e.BTN_TOOL_DOUBLETAP],
-    e.EV_ABS: [e.ABS_X, e.ABS_Y, mod._ABS_MT_SLOT,
-               mod._ABS_MT_POSITION_X, mod._ABS_MT_POSITION_Y,
-               mod._ABS_MT_TRACKING_ID],
+    e.EV_KEY: [e.BTN_LEFT, e.BTN_TOUCH, e.BTN_TOOL_FINGER, e.BTN_TOOL_DOUBLETAP],
+    e.EV_ABS: _MT_AXES,
 }
+_TOUCHSCREEN_CAPS = {e.EV_KEY: [e.BTN_TOUCH], e.EV_ABS: _MT_AXES}
 _KEYBOARD_CAPS = {e.EV_KEY: [e.KEY_A, e.KEY_S, e.KEY_SPACE, e.KEY_LEFTMETA]}
 _MOUSE_CAPS = {e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT], e.EV_REL: [e.REL_X, e.REL_Y]}
 
@@ -387,8 +394,8 @@ def test_discover_enrolls_a_multitouch_trackpad(monkeypatch):
         "/dev/input/event2": _FakeDevice("Mouse", _MOUSE_CAPS),
     }
     _, found = _discover_with(monkeypatch, devices)
-    by_path = {path: (is_trackpad, is_keyboard)
-               for path, _dev, is_trackpad, is_keyboard, _name in found}
+    by_path = {path: (trackpad_res is not None, is_keyboard)
+               for path, _dev, trackpad_res, is_keyboard, _name in found}
 
     assert by_path["/dev/input/event0"] == (True, False)   # trackpad
     assert by_path["/dev/input/event1"] == (False, True)   # keyboard
@@ -400,14 +407,33 @@ def test_discovered_trackpad_then_reports_scrolls(monkeypatch):
     mouse activity when two fingers scroll on it."""
     devices = {"/dev/input/event0": _FakeDevice("Touchpad", _TOUCHPAD_CAPS)}
     source, found = _discover_with(monkeypatch, devices)
-    path, _dev, is_trackpad, _is_kbd, _name = found[0]
-    assert is_trackpad
-    source.register_trackpad(path)   # what EvdevSource.run does for a hit
+    path, _dev, trackpad_res, _is_kbd, _name = found[0]
+    assert trackpad_res is not None
+    source.register_trackpad(path, trackpad_res)   # what _rescan does for a hit
 
     calls = []
     source._on_mouse_activity = calls.append
     _two_finger_scroll(source, path)
     assert calls, "a two-finger scroll on a discovered trackpad counted nothing"
+
+
+@pytest.mark.parametrize("caps, props, expected", [
+    # INPUT_PROP_* available: the kernel's pointer/direct flags decide.
+    (_TOUCHPAD_CAPS, [mod._INPUT_PROP_POINTER], True),
+    (_TOUCHPAD_CAPS, [mod._INPUT_PROP_DIRECT], False),
+    (_TOUCHSCREEN_CAPS, [mod._INPUT_PROP_DIRECT], False),
+    # No INPUT_PROP_* exposed: fall back to BTN_TOOL_FINGER.
+    (_TOUCHPAD_CAPS, None, True),
+    (_TOUCHSCREEN_CAPS, None, False),
+])
+def test_discover_enrolls_touchpads_but_not_touchscreens(
+        monkeypatch, caps, props, expected):
+    """Regression: a laptop touchscreen and its pen digitizer report the same
+    ABS_MT axes as a touchpad, so every screen touch used to count as mouse
+    navigation."""
+    devices = {"/dev/input/event0": _FakeDevice("Device", caps, props)}
+    _, found = _discover_with(monkeypatch, devices)
+    assert (found[0][2] is not None) is expected
 
 
 def test_discover_skips_devices_with_neither_keys_nor_rel(monkeypatch):

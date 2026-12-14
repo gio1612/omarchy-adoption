@@ -58,29 +58,107 @@ _ABS_MT_TRACKING_ID = getattr(e, "ABS_MT_TRACKING_ID", 57)
 _ABS_MT_POSITION_X = getattr(e, "ABS_MT_POSITION_X", 53)
 _ABS_MT_POSITION_Y = getattr(e, "ABS_MT_POSITION_Y", 54)
 _ABS_MT_TRACKING_ID_EMPTY = -1
+_BTN_TOOL_FINGER = getattr(e, "BTN_TOOL_FINGER", 325)
 
-# A two-finger scroll must accumulate at least this many absolute units of
-# movement before it counts, and each further chunk this size counts again --
-# so both a quick flick and a long drag register, without per-scanline noise.
+# A touchpad and a touchscreen both report ABS_MT_POSITION_X, so multitouch
+# capability alone does not make a device a pointer. The kernel's own answer
+# is INPUT_PROP_POINTER ("moves a cursor somewhere else") vs INPUT_PROP_DIRECT
+# ("you touch the thing you are pointing at"); libinput draws the same line.
+# Without this check a laptop touchscreen and its pen digitizer both enrol as
+# trackpads and every screen touch counts as mouse navigation.
+_INPUT_PROP_POINTER = getattr(e, "INPUT_PROP_POINTER", 0)
+_INPUT_PROP_DIRECT = getattr(e, "INPUT_PROP_DIRECT", 1)
+
+# How far each finger must travel before a scroll chunk counts; each further
+# chunk this size counts again, so both a quick flick and a long drag
+# register without per-scanline noise.
+#
+# Millimetres, not device units, because devices disagree wildly about what a
+# unit is: this laptop's touchpad reports 12 units/mm and its touchscreen 100.
+# A fixed unit threshold meaning "a deliberate 3mm swipe" on the first means
+# "0.4mm of jitter" on the second.
+SCROLL_CHUNK_MM = 3.5
+
+# Used when a device reports no resolution at all (0). Roughly SCROLL_CHUNK_MM
+# on a typical ~12 units/mm touchpad.
 SCROLL_THRESHOLD = 40
 
 # Minimum number of concurrent fingers before movement is treated as a
 # deliberate two-finger scroll rather than single-finger cursor motion.
 SCROLL_MIN_FINGERS = 2
 
+# Stand-in for a finger that has not moved since the last chunk fired.
+_NO_TRAVEL = (0, 0)
+
+
+def _input_props(device) -> tuple[int, ...]:
+    """The device's INPUT_PROP_* set, or () when python-evdev is too old to
+    expose it (the caller falls back to a capability check)."""
+    props = getattr(device, "input_props", None)
+    if props is None:
+        return ()
+    try:
+        return tuple(props() if callable(props) else props)
+    except OSError:
+        return ()
+
+
+def _abs_resolution(device, code: int) -> int:
+    """units/mm for one ABS axis; 0 when the device does not say."""
+    try:
+        return int(device.absinfo(code).resolution)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return 0
+
+
+def _trackpad_resolution(device, capabilities) -> tuple[int, int] | None:
+    """(x_res, y_res) if `device` is a multitouch *pointer* -- a touchpad --
+    else None. Multitouch alone is not enough: a touchscreen and a pen
+    digitizer report the same ABS_MT axes, and counting a screen touch as
+    mouse navigation quietly sinks the keyboard/mouse split."""
+    if _ABS_MT_POSITION_X not in capabilities.get(e.EV_ABS, ()):
+        return None
+    props = _input_props(device)
+    if props:
+        if _INPUT_PROP_DIRECT in props or _INPUT_PROP_POINTER not in props:
+            return None
+    elif _BTN_TOOL_FINGER not in capabilities.get(e.EV_KEY, ()):
+        # No INPUT_PROP_* to consult: a touchpad still advertises the
+        # finger-count tools it can report, a touchscreen has BTN_TOUCH alone.
+        return None
+    return (_abs_resolution(device, _ABS_MT_POSITION_X),
+            _abs_resolution(device, _ABS_MT_POSITION_Y))
+
+
+def _chunk_threshold(resolution: int) -> float:
+    """Scroll chunk size expressed in one axis's own device units."""
+    if resolution and resolution > 0:
+        return resolution * SCROLL_CHUNK_MM
+    return float(SCROLL_THRESHOLD)
+
 
 class TrackpadScrollDetector:
     """Detects deliberate two-finger scroll gestures from multitouch (protocol
-    B) trackpad events. Returns True from `feed` once a scroll chunk crosses
-    the movement threshold while >=2 fingers are down. Only emits derived
-    signals; raw coordinates are discarded after classification."""
+    B) trackpad events. Returns True from `feed` once >=2 fingers have each
+    travelled a chunk's worth in the *same* direction along the *same* axis.
+    Only emits derived signals; raw coordinates are discarded after
+    classification.
 
-    def __init__(self) -> None:
+    Per finger, per axis, same direction is what separates a scroll from
+    everything else the pad sees. Accumulating one shared signed total instead
+    (what this used to do) fired on a pinch, on a two-finger tap that wobbled,
+    and -- by far the most common case -- on a thumb resting on the pad while
+    a single finger moved the cursor, because X and Y deltas from every finger
+    all landed in the same running sum and a resting thumb's jitter counted
+    towards it."""
+
+    def __init__(self, res_x: int = 0, res_y: int = 0) -> None:
         self._slots: dict[int, int] = {}                  # slot -> tracking_id
         self._positions: dict[int, tuple[int, int]] = {}  # tracking_id -> (x, y)
         self._seen: dict[int, tuple[bool, bool]] = {}     # tracking_id -> (x_seen, y_seen)
-        self._acc = 0
+        self._travel: dict[int, list[int]] = {}           # tracking_id -> [dx, dy]
         self._active_slot = 0
+        self._thresholds = (_chunk_threshold(res_x), _chunk_threshold(res_y))
 
     def feed(self, code: int, value: int) -> bool:
         """Process one ABS_MT event. Returns True when a scroll chunk fired."""
@@ -95,8 +173,9 @@ class TrackpadScrollDetector:
                 if tid is not None:
                     self._positions.pop(tid, None)
                     self._seen.pop(tid, None)
+                    self._travel.pop(tid, None)
                 if self._finger_count() < SCROLL_MIN_FINGERS:
-                    self._acc = 0
+                    self._travel.clear()
                 return False
             self._slots[slot] = value
             return False
@@ -105,19 +184,17 @@ class TrackpadScrollDetector:
             tid = self._slots.get(self._active_slot)
             if tid is None:
                 return False
-            x, y = self._positions.get(tid, (0, 0))
+            axis = 0 if code == _ABS_MT_POSITION_X else 1
+            position = self._positions.get(tid, (0, 0))
             seen_x, seen_y = self._seen.get(tid, (False, False))
-            if code == _ABS_MT_POSITION_X:
-                moved = (value - x) if seen_x else 0  # first reading primes, no delta
-                self._positions[tid] = (value, y)
-                self._seen[tid] = (True, seen_y)
-            else:
-                moved = (value - y) if seen_y else 0
-                self._positions[tid] = (x, value)
-                self._seen[tid] = (seen_x, True)
+            seen = (seen_x, seen_y)[axis]
+            moved = (value - position[axis]) if seen else 0  # first reading primes
+            self._positions[tid] = (
+                (value, position[1]) if axis == 0 else (position[0], value))
+            self._seen[tid] = (True, seen_y) if axis == 0 else (seen_x, True)
             if self._finger_count() < SCROLL_MIN_FINGERS:
                 return False
-            self._acc += moved
+            self._travel.setdefault(tid, [0, 0])[axis] += moved
             return self._flush_if_scroll()
 
         return False
@@ -126,9 +203,17 @@ class TrackpadScrollDetector:
         return len(self._slots)
 
     def _flush_if_scroll(self) -> bool:
-        if abs(self._acc) >= SCROLL_THRESHOLD:
-            self._acc = 0
-            return True
+        for axis, threshold in enumerate(self._thresholds):
+            forward = backward = 0
+            for tid in self._slots.values():
+                travelled = self._travel.get(tid, _NO_TRAVEL)[axis]
+                if travelled >= threshold:
+                    forward += 1
+                elif travelled <= -threshold:
+                    backward += 1
+            if max(forward, backward) >= SCROLL_MIN_FINGERS:
+                self._travel.clear()
+                return True
         return False
 
 
@@ -196,18 +281,19 @@ class EvdevSource:
             "keyboards": len(self._keyboards),
         }
 
-    def register_trackpad(self, path: str) -> TrackpadScrollDetector:
+    def register_trackpad(self, path: str,
+                          resolution: tuple[int, int] = (0, 0)) -> TrackpadScrollDetector:
         """Marks `path` as a multitouch trackpad so its ABS_MT stream feeds a
-        scroll detector. Called by _rescan for devices whose capabilities
-        actually advertise ABS_MT_POSITION_X, and by tests that drive
-        _handle_event directly.
+        scroll detector, sized to that device's own units/mm. Called by
+        _rescan for devices _trackpad_resolution accepts as pointers, and by
+        tests that drive _handle_event directly.
 
         Registration is explicit on purpose: _handle_event used to create a
         detector for *any* device that emitted an EV_ABS event, which quietly
         enrolled graphics tablets, joysticks and lid switches as trackpads."""
         detector = self._trackpads.get(path)
         if detector is None:
-            detector = TrackpadScrollDetector()
+            detector = TrackpadScrollDetector(*resolution)
             self._trackpads[path] = detector
         return detector
 
@@ -220,25 +306,26 @@ class EvdevSource:
                 discovered = await asyncio.to_thread(self._discover)
             except OSError:
                 discovered = []
-            for path, device, is_trackpad, is_keyboard, name in discovered:
+            for path, device, trackpad_res, is_keyboard, name in discovered:
                 if self._stop or path in self._devices:
                     device.close()
                     continue
-                if is_trackpad:
-                    self.register_trackpad(path)
+                if trackpad_res is not None:
+                    self.register_trackpad(path, trackpad_res)
                 if is_keyboard:
                     self._keyboards.add(path)
-                kinds = ("".join((" trackpad" if is_trackpad else "",
+                kinds = ("".join((" trackpad" if trackpad_res is not None else "",
                                   " keyboard" if is_keyboard else "")))
                 self._log(f"device:{path} name={name!r}{kinds}")
                 self._devices[path] = asyncio.create_task(
                     self._read_device(path, device))
             await asyncio.sleep(RESCAN_INTERVAL_S)
 
-    def _discover(self) -> list[tuple[str, object, bool, bool, str]]:
+    def _discover(self) -> list[tuple[str, object, tuple[int, int] | None, bool, str]]:
         """Blocking half of the rescan: opens newly appeared devices and
-        reports (path, device, is_trackpad, is_keyboard, name) for each one we
-        want to read. Runs on a worker thread; the caller owns task creation.
+        reports (path, device, trackpad_res, is_keyboard, name) for each one
+        we want to read -- trackpad_res being that device's (x, y) units/mm
+        when it is a multitouch pointer, and None when it is not one. Runs on a worker thread; the caller owns task creation.
 
         Also refreshes the access-health counters. `evdev.list_devices()` only
         returns nodes the process can already open, so counting what is
@@ -252,7 +339,7 @@ class EvdevSource:
             1 for path in all_paths
             if path not in readable and not os.access(path, os.R_OK))
 
-        found: list[tuple[str, object, bool, bool, str]] = []
+        found: list[tuple[str, object, tuple[int, int] | None, bool, str]] = []
         for path in sorted(readable):
             if path in self._devices:
                 continue
@@ -274,8 +361,8 @@ class EvdevSource:
                 continue
             keys = capabilities.get(e.EV_KEY, ())
             is_keyboard = all(code in keys for code in _KEYBOARD_PROBE_KEYS)
-            has_mt = _ABS_MT_POSITION_X in capabilities.get(e.EV_ABS, ())
-            found.append((path, device, has_mt, is_keyboard, name))
+            found.append((path, device, _trackpad_resolution(device, capabilities),
+                          is_keyboard, name))
         return found
 
     async def _read_device(self, path: str, device) -> None:
