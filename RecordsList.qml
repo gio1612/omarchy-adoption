@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // "Best of the best" leaderboard: one card per all-time personal best.
@@ -11,7 +12,7 @@ Column {
 
   property var cards: []
   property string title: "Best of the best"
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
 
   spacing: Style.spacing.md
@@ -57,7 +58,7 @@ Column {
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
         text: card.modelData.value
-        color: Color.accent
+        color: Commons.Color.accent
         font.bold: true
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall

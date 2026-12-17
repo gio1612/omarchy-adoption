@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // WPM trend sparkline. `points` is a pre-normalized [{x: 0..1, y: 0..1|null}]
 // series from StatsFormat.wpmSparkPoints -- a null y is a day with no typing,
@@ -12,7 +13,7 @@ Canvas {
   id: root
 
   property var points: []
-  property color lineColor: Color.accent
+  property color lineColor: Commons.Color.accent
   property int strokeWidth: Style.space(2)
   property int dotRadius: Style.space(2)
   property int verticalPadding: Style.space(3)

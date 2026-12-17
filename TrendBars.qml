@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // Per-day keyboard-share bars for the trailing history window, with the
 // oldest/newest day labels underneath.
@@ -15,7 +16,7 @@ Column {
   property string oldestLabel: ""
   property string newestLabel: "today"
   property string title: "Trend"
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
   property int barHeight: Style.space(28)
   property bool animated: true
@@ -85,7 +86,7 @@ Column {
           anchors.bottom: parent.bottom
           width: parent.width
           height: slot.height * (slot.modelData.kbFrac || 0)
-          color: Color.accent
+          color: Commons.Color.accent
           Behavior on height {
             enabled: root.animated
             NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }

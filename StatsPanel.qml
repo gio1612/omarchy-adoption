@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 import "StatsFormat.js" as Fmt
@@ -146,7 +147,7 @@ Panel {
           radius: Style.cornerRadius > 0 ? height / 2 : 0
           color: root.connectedToDaemon ? Style.selectedAccentFill : Style.normalFill
           borderSpec: Border.flat(
-            root.connectedToDaemon ? Color.accent : root.barForeground,
+            root.connectedToDaemon ? Commons.Color.accent : root.barForeground,
             Style.space(1))
 
           Text {
@@ -154,7 +155,7 @@ Panel {
             anchors.centerIn: parent
             textFormat: Text.PlainText
             text: root.windowLabel.toUpperCase()
-            color: root.connectedToDaemon ? Color.accent : Util.alpha(root.barForeground, 0.6)
+            color: root.connectedToDaemon ? Commons.Color.accent : Util.alpha(root.barForeground, 0.6)
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.bold: true
             font.pixelSize: Style.font.caption
@@ -242,8 +243,8 @@ Panel {
             visible: root.connectedToDaemon && root.inputBlocked
             height: visible ? inputWarnColumn.implicitHeight + Style.spacing.xxl : 0
             radius: Style.cornerRadius
-            color: Util.alpha(Color.urgent, 0.12)
-            borderSpec: Border.flat(Color.urgent, Style.space(1))
+            color: Util.alpha(Commons.Color.urgent, 0.12)
+            borderSpec: Border.flat(Commons.Color.urgent, Style.space(1))
 
             Column {
               id: inputWarnColumn
@@ -258,7 +259,7 @@ Panel {
                 width: parent.width
                 textFormat: Text.PlainText
                 text: "⚠  No input access"
-                color: Color.urgent
+                color: Commons.Color.urgent
                 font.family: root.bar ? root.bar.fontFamily : Style.font.family
                 font.bold: true
                 font.pixelSize: Style.font.bodySmall

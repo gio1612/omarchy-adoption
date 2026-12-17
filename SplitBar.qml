@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // Two-segment composition bar for an A-vs-B percentage, with a headline row
 // above it and a caption below. Used for both keyboard-vs-mouse navigation
@@ -18,7 +19,7 @@ Column {
   property string emptyText: "Nothing recorded yet"
   property string caption: ""
   property string trendCaption: ""
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
   property int valueFontSize: Style.font.title
   property int barHeight: Style.space(14)
@@ -42,7 +43,7 @@ Column {
       visible: root.hasValue
       textFormat: Text.PlainText
       text: root.leadingLabel
-      color: Color.accent
+      color: Commons.Color.accent
       font.bold: true
       font.family: root.fontFamily
       font.pixelSize: root.valueFontSize
@@ -91,7 +92,7 @@ Column {
     Rectangle {
       width: track.width * root.fraction
       height: track.height
-      color: Color.accent
+      color: Commons.Color.accent
       Behavior on width {
         enabled: root.animated
         NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic }

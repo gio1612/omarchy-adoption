@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Debug Audit: a toggle that turns on the daemon's in-memory classification
@@ -19,7 +20,7 @@ Column {
   property bool loggingEnabled: false
   property var lines: []
   property int totalLines: 0
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
   property int maxHeight: Style.space(180)
 
