@@ -363,7 +363,7 @@ Panel {
             spacing: Style.spacing.lg
 
             SectionHeader {
-              text: "PERSONAL BESTS · ALL TIME"
+              text: "PERSONAL BESTS"
             }
 
             RecordsList {

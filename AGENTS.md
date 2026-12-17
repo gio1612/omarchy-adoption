@@ -31,16 +31,18 @@ Front end (QML, loaded by the Omarchy shell):
 
 | File | Role |
 |---|---|
-| `BarWidget.qml` | manifest entry point; owns the bar label, settings, and the panel Loader |
-| `BackendClient.qml` | JSON-lines Unix-socket client with backoff + request bookkeeping |
-| `StatsPanel.qml` | popup composition and **all** derivation; no hand-drawn chrome |
-| `SplitBar.qml` | two-segment A-vs-B percentage bar (nav split, app launches) |
-| `Sparkline.qml` | WPM trend canvas |
-| `TrendBars.qml` | per-day keyboard-share bars |
-| `KeyHeatmap.qml` | per-key heatmap: board drawn from `StatsFormat.js`'s layout table, modifier chips, keyboard selector, top 10 |
-| `RecordsList.qml` | "Best of the best" cards |
-| `AuditLogSection.qml` | Debug Audit toggle + virtualized log tail |
-| `StatsFormat.js` | pure formatting/derivation helpers, shared by all of the above |
+| `BarWidget.qml` | manifest entry point; bar glyph + keyboard-nav %, tooltip, the `window` enum setting, owns the BackendClient |
+| `BackendClient.qml` | protocol v2 JSON-lines client with backoff + request bookkeeping; holds the current window |
+| `StatsPanel.qml` | popup composition: header window buttons, status banner, adoption, trend, typing, keys, bests, diagnostics |
+| `StatusBanner.qml` | the one status message: daemon offline, input blocked, or no data |
+| `StatTile.qml` | headline number with its delta vs the previous period and a count caption |
+| `Sparkline.qml` | WPM trend canvas on a fixed floor |
+| `TrendBars.qml` | per-day keyboard-share bars with a 50% guide |
+| `KeyHeatmap.qml` | per-key heatmap: board, legend, modifier chips, keyboard selector, top 10 |
+| `KeyboardLayouts.js` | key-legend tables (US ANSI default, LatAm ISO), picked by the daemon's `layout` |
+| `RecordsList.qml` | personal-best cards |
+| `AuditLogSection.qml` | collapsed Diagnostics: input health, audit toggle, virtualized log tail |
+| `StatsFormat.js` | pure formatting/derivation helpers; tested by `node --test tests/js/` |
 
 Back end (`backend/*.py`):
 
@@ -108,6 +110,7 @@ python3 -m pytest tests/ -q      # unit tests
 python3 tools/smoke_daemon.py    # boots the real daemon on a real socket,
                                  # SIGTERMs it, asserts a clean shutdown
 ./tools/lint-qml.sh              # qmllint against the installed Omarchy shell
+node --test tests/js/            # StatsFormat.js against protocol v2 shapes
 ruff check backend tests tools
 ./tools/check-version.sh         # manifest.json version == DAEMON_VERSION
 shellcheck scripts/*.sh          # in .venv (shellcheck-py)
