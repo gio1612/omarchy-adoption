@@ -131,11 +131,10 @@ async def fetch_keybind_allowlists(
     A *failure* must never be indistinguishable from "this user has no
     binds". hyprctl reports a bad/stale instance signature by printing
     "Couldn't connect to .../.socket.sock. (4)" -- on **stdout** -- and
-    exiting 4. Feeding that straight to parse_binds_json yields four empty
-    sets, which the caller would then install as the live allowlist, and
-    keyboard-nav attribution silently dies until the next config reload. So
-    the exit code and the JSON shape are both checked here, and anything
-    unexpected is raised rather than parsed into emptiness."""
+    exiting 4. Parsed leniently, that is four empty sets, which the caller
+    would install as the live allowlist, and keyboard-nav attribution would
+    silently die until the next config reload. So the exit code and the JSON
+    shape are both checked, and anything unexpected is raised."""
     proc = await asyncio.create_subprocess_exec(
         "hyprctl", "binds", "-j",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -162,26 +161,8 @@ async def fetch_keybind_allowlists(
     return _allowlists_from_binds(binds)
 
 
-def parse_binds_json(raw: str) -> dict[str, set[tuple[int, str]]]:
-    """Returns {"nav": ..., "app_launch": ..., "panel_launch": ...,
-    "cheatsheet": ...}, each a set of (modmask, KEY) pairs. Breaking
-    return-type change from the previous bare-set return -- update callers
-    (daemon.py) and tests/test_keybinds.py accordingly."""
-    try:
-        binds = json.loads(raw)
-    except json.JSONDecodeError:
-        binds = None
-    if not isinstance(binds, list):
-        return {"nav": set(), "app_launch": set(), "panel_launch": set(),
-                "cheatsheet": set()}
-    return _allowlists_from_binds(binds)
-
-
 def _allowlists_from_binds(
         binds: list) -> dict[str, set[tuple[int, str]]]:
-    """Shared core of parse_binds_json and fetch_keybind_allowlists, taking
-    the already-decoded bind list so the strict fetch path does not have to
-    parse the same JSON twice."""
     result: dict[str, set[tuple[int, str]]] = {
         "nav": set(), "app_launch": set(), "panel_launch": set(),
         "cheatsheet": set()}

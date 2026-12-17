@@ -2,13 +2,11 @@
 """End-to-end smoke test: boot the real daemon, talk to its real Unix socket,
 then shut it down and assert it exited cleanly.
 
-The unit tests exercise `_process_message` directly. This exercises the parts
-they cannot: `asyncio.start_unix_server`, the socket path layout, the
-newline-delimited framing over an actual connection, and -- most importantly --
-the ordered shutdown. A request racing `storage.close()` used to raise
-`sqlite3.ProgrammingError: Cannot operate on a closed database`, escape the
-client handler, and crash-loop the systemd service. That race is asserted
-against here.
+The unit tests drive the daemon in-process. This exercises what they cannot:
+`asyncio.start_unix_server`, the socket path layout, the newline-delimited
+framing over an actual connection, and the ordered shutdown, where a request
+racing `storage.close()` must get a protocol error instead of crashing the
+service.
 
 Runs anywhere Python and evdev import: no Hyprland, no input devices, no
 systemd. Used by CI's install-smoke job and runnable by hand:
@@ -148,9 +146,8 @@ async def main() -> int:
         counter.on_key("Smoke Laptop", 30, 1)
         counter.on_key("Smoke Laptop", 30, 0)
 
-        # SIGTERM with a client still connected -- exactly the shape systemd
-        # produces on `systemctl --user restart`, and exactly the shape that
-        # used to crash the service.
+        # SIGTERM with a client still connected: what systemd does on
+        # `systemctl --user restart`.
         os.kill(os.getpid(), signal.SIGTERM)
         try:
             await asyncio.wait_for(run_task, 15)

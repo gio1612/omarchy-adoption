@@ -4,7 +4,7 @@ import json
 import keybinds
 import pytest
 from evdev import ecodes as e
-from keybinds import NavComboMatcher, parse_binds_json
+from keybinds import NavComboMatcher, _allowlists_from_binds
 
 
 def bind(modmask=64, key="LEFT", dispatcher="__lua", description="", **extra):
@@ -15,7 +15,7 @@ def bind(modmask=64, key="LEFT", dispatcher="__lua", description="", **extra):
 
 
 def parse(entries):
-    return parse_binds_json(json.dumps(entries))
+    return _allowlists_from_binds(entries)
 
 
 def parse_nav(entries):
@@ -121,25 +121,12 @@ def test_keyless_non_workspace_nav_stays_out():
 
 def test_empty_key_and_garbage_skipped():
     # Omarchy's "Switch to group window N" binds carry no usable key at all
-    raw = json.dumps([
+    result = parse([
         {"modmask": 72, "key": "", "keycode": 0, "dispatcher": "__lua",
          "description": "Switch to group window 1"},
         "not-a-dict",
         {**bind(), "modmask": "not-an-int"},
     ])
-    result = parse_binds_json(raw)
-    assert result == {
-        "nav": set(), "app_launch": set(), "panel_launch": set(), "cheatsheet": set()}
-
-
-def test_invalid_json_returns_empty():
-    result = parse_binds_json("not json at all")
-    assert result == {
-        "nav": set(), "app_launch": set(), "panel_launch": set(), "cheatsheet": set()}
-
-
-def test_non_list_json_returns_empty():
-    result = parse_binds_json(json.dumps({"not": "a list"}))
     assert result == {
         "nav": set(), "app_launch": set(), "panel_launch": set(), "cheatsheet": set()}
 

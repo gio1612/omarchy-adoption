@@ -104,9 +104,6 @@ class HyprSocketClient:
             except (OSError, ConnectionError):
                 pass
             finally:
-                # Every reconnect used to abandon its transport here. Over a
-                # session with repeated Hyprland restarts that leaked one
-                # socket + transport per attempt.
                 await _close_writer(writer)
             if self._stop:
                 return
