@@ -43,7 +43,25 @@ attributed to the old nav allowlist or a click/wheel within 0.4 s):
 In the timeline, the 12 dropped episodes are 4 title-only retitles, 4 hover focus
 changes, 3 special-workspace toggles by bind and 1 focus change by bind.
 
+Model C (decisions 1-3) on the same captures:
+
+| Capture | Episodes | Keyboard | Mouse | Unattributed |
+|---|---|---|---|---|
+| `nav_timeline.log` | 10 | 6 | 4 | 0 |
+| `socket2_live.log` | 14 | 0 | 0 | 14 |
+
+Retitles and the focus change that follows a window closing are no longer
+episodes. Hover focus changes count as mouse, special-workspace toggles and other
+bind-driven changes as keyboard. `socket2_live.log` has no inputs, so every
+episode in it is unattributed; 32 of its old 46 were retitles or window
+open/close.
+
 ## Units landed
 
 | Unit | Commit | Check |
 |---|---|---|
+| 0 Replay harness, old-model baseline | d4badea | pytest, ruff, smoke |
+| 1 Delete dead bind parser, history comments | 6bd26b8 | pytest, ruff, smoke |
+| 2a Stale Hyprland signature, no `os.environ` writes | d0c76de | failing tests first; pytest, ruff, smoke |
+| 2b One parameter table (`enabled: "false"` no longer enables logging) | 8bbdbe2 | failing test first; pytest, ruff, smoke |
+| 2c One `ModifierState`, released on unplug and `SYN_DROPPED` | 4a093e3 | failing tests first; pytest, ruff, smoke |

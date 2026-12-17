@@ -1,73 +1,144 @@
-"""Mouse-vs-keyboard attribution for Hyprland window/workspace navigation.
+"""Who caused what Hyprland did: keyboard, mouse, or neither.
 
-Not an Omarchy-documented convention -- our own timing-correlation heuristic.
-Only ever timestamps are tracked in memory; nothing about *what* was pressed
-or clicked is persisted.
+Navigation is an effect: the focused window, workspace, special workspace or
+monitor changed (hypr_ipc.FocusTracker decides that). Its cause is the most
+recent input within CAUSE_WINDOW_S before it: a bind press is the keyboard,
+a click, wheel tick, touch or pointer motion is the mouse, nothing is
+unattributed. Focus changes that come with a window opening or closing are
+not navigation.
 
-Known limitation (documented, not fixed): a bound combo that happens to be
-followed within the correlation window by an unrelated focus change (e.g. a
-notification popup stealing focus) can be misattributed as "keyboard nav".
-This is inherent to timing correlation without dispatcher-identity ground
-truth, and is an acceptable trade-off for a personal adoption metric.
+An app launch is an opened window. Its cause is the most recent arm: any bind
+press within KEYBIND_LAUNCH_S, or a launcher-menu bind within PANEL_LAUNCH_S
+(the menu stays open while the user picks). An exec bind whose only effect is
+a focus change (launch-or-focus of a running app) is a launch too.
+
+Only timestamps are held here, in memory.
 """
 
 from __future__ import annotations
 
-CORRELATION_WINDOW_S = 0.4
-COALESCE_WINDOW_S = 0.08
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from events import (
+    BindPressed,
+    FocusChanged,
+    PointerMoved,
+    WindowClosed,
+    WindowOpened,
+)
+from keybinds import BindKind
+
+CAUSE_WINDOW_S = 0.4
+# One user action makes Hyprland emit several events within a millisecond
+# or two; changes this close together are one episode.
+EPISODE_BURST_S = 0.08
+KEYBIND_LAUNCH_S = 3.0
+PANEL_LAUNCH_S = 12.0
 
 
-class NavAttributor:
-    """Attributes a Hyprland nav episode to 'keyboard', 'mouse', or None."""
-
-    def __init__(self, correlation_window_s: float = CORRELATION_WINDOW_S):
-        self._window = correlation_window_s
-        self._last_mouse_ts: float | None = None
-        self._last_kbd_nav_ts: float | None = None
-
-    def note_mouse_activity(self, monotonic_ts: float) -> None:
-        """Call on a mouse button press or wheel-scroll tick -- both are
-        decided by the caller (evdev_reader). Pointer motion is never
-        forwarded, so it can't contaminate the split."""
-        self._last_mouse_ts = monotonic_ts
-
-    def note_keyboard_nav_combo(self, monotonic_ts: float) -> None:
-        """Call only when the keydown's (modmask, key) matches the live
-        nav-dispatcher allowlist from keybinds.py -- never for a bare typing
-        keystroke, so normal prose never touches this channel."""
-        self._last_kbd_nav_ts = monotonic_ts
-
-    def attribute(self, episode_ts: float) -> str | None:
-        kbd_ok = self._within_window(self._last_kbd_nav_ts, episode_ts)
-        mouse_ok = self._within_window(self._last_mouse_ts, episode_ts)
-        if kbd_ok and mouse_ok:
-            return "keyboard" if self._last_kbd_nav_ts > self._last_mouse_ts else "mouse"
-        if kbd_ok:
-            return "keyboard"
-        if mouse_ok:
-            return "mouse"
-        return None
-
-    def _within_window(self, ts: float | None, episode_ts: float) -> bool:
-        if ts is None:
-            return False
-        delta = episode_ts - ts
-        return 0 <= delta <= self._window
+def _within(since: float | None, at: float, window: float) -> bool:
+    return since is not None and 0 <= at - since <= window
 
 
-class EpisodeCoalescer:
-    """Coalesces bursts of related Hyprland events (e.g. activewindow and
-    workspace firing together for one user action) into a single nav episode,
-    keyed on the earliest event's timestamp."""
+@dataclass
+class _Episode:
+    at: float
+    outcome: str
+    launch: bool
+    with_window: bool
 
-    def __init__(self, coalesce_window_s: float = COALESCE_WINDOW_S):
-        self._window = coalesce_window_s
-        self._pending_ts: float | None = None
 
-    def add_event(self, monotonic_ts: float) -> float | None:
-        """Returns the episode timestamp to attribute now if this event opens
-        a new episode, or None if it was merged into the still-open one."""
-        if self._pending_ts is not None and (monotonic_ts - self._pending_ts) <= self._window:
-            return None
-        self._pending_ts = monotonic_ts
-        return monotonic_ts
+class NavAttribution:
+    """Feed it events with `observe`; `drain` returns the outcomes settled
+    so far as metric names (nav_keyboard, launch_panel, ...)."""
+
+    def __init__(self) -> None:
+        self._bind_at: float | None = None
+        self._bind_kinds: frozenset[BindKind] = frozenset()
+        self._pointer_at: float | None = None
+        self._keybind_arm: float | None = None
+        self._panel_arm: float | None = None
+        self._window_at: float | None = None
+        self._episode: _Episode | None = None
+        self._outcomes: list[str] = []
+
+    def observe(self, event) -> None:
+        handler = _OBSERVERS.get(type(event))
+        if handler is not None:
+            handler(self, event)
+
+    def drain(self, now: float) -> list[str]:
+        self._settle(now)
+        outcomes, self._outcomes = self._outcomes, []
+        return outcomes
+
+    def _settle(self, now: float) -> None:
+        episode = self._episode
+        if episode is None or now - episode.at <= EPISODE_BURST_S:
+            return
+        self._episode = None
+        if episode.with_window:
+            return
+        self._outcomes.append(episode.outcome)
+        if episode.launch and self._keybind_arm is not None:
+            self._keybind_arm = None
+            self._outcomes.append("launch_keybind")
+
+    def _bind(self, event: BindPressed) -> None:
+        self._bind_at, self._bind_kinds = event.at, event.kinds
+        if BindKind.PANEL in event.kinds:
+            self._panel_arm = event.at
+        else:
+            self._keybind_arm = event.at
+
+    def _pointer(self, event: PointerMoved) -> None:
+        self._pointer_at = event.at
+
+    def _focus(self, event: FocusChanged) -> None:
+        episode = self._episode
+        if episode is not None and event.at - episode.at <= EPISODE_BURST_S:
+            return
+        self._settle(event.at)
+        keyboard = _within(self._bind_at, event.at, CAUSE_WINDOW_S)
+        mouse = _within(self._pointer_at, event.at, CAUSE_WINDOW_S)
+        if keyboard and mouse:
+            keyboard = self._bind_at >= self._pointer_at
+            mouse = not keyboard
+        outcome = ("nav_keyboard" if keyboard
+                   else "nav_mouse" if mouse else "nav_unattributed")
+        self._episode = _Episode(
+            event.at, outcome,
+            launch=keyboard and BindKind.LAUNCH in self._bind_kinds,
+            with_window=_within(self._window_at, event.at, EPISODE_BURST_S))
+
+    def _window(self, at: float) -> None:
+        self._window_at = at
+        if self._episode is not None and at - self._episode.at <= EPISODE_BURST_S:
+            self._episode.with_window = True
+
+    def _opened(self, event: WindowOpened) -> None:
+        self._window(event.at)
+        keybind = _within(self._keybind_arm, event.at, KEYBIND_LAUNCH_S)
+        panel = _within(self._panel_arm, event.at, PANEL_LAUNCH_S)
+        if keybind and panel:
+            keybind = self._keybind_arm >= self._panel_arm
+            panel = not keybind
+        if keybind:
+            self._keybind_arm = None
+            self._outcomes.append("launch_keybind")
+        elif panel:
+            self._panel_arm = None
+            self._outcomes.append("launch_panel")
+
+    def _closed(self, event: WindowClosed) -> None:
+        self._window(event.at)
+
+
+_OBSERVERS: dict[type, Callable[[NavAttribution, object], None]] = {
+    BindPressed: NavAttribution._bind,
+    PointerMoved: NavAttribution._pointer,
+    FocusChanged: NavAttribution._focus,
+    WindowOpened: NavAttribution._opened,
+    WindowClosed: NavAttribution._closed,
+}

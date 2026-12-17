@@ -1,25 +1,17 @@
 #!/usr/bin/env python3
 """Omarchy Adoption Tracker background daemon.
 
-Ties together evdev input classification, Hyprland IPC nav-attribution, and
-the SUPER+K cheatsheet combo detected straight off the raw keyboard stream
-into local SQLite aggregates, served to the plugin's Quickshell
-BarWidget/Panel over a Unix socket. Local-only: no network calls. Nothing
-typed is ever persisted: no key events, timestamps of keys, order or
-sequences. Per key code the daemon keeps only a per-day press count, split by
-keyboard and held modifiers, served by the `key_heatmap` command.
+Reads input devices and Hyprland's event socket, attributes what happened,
+keeps daily aggregates in SQLite and serves them to the bar widget over a
+Unix socket (docs/protocol.md). Local only: no network calls, and nothing
+typed is ever stored.
 
-Structure:
+  * `handle_event` is the one entry for input and Hyprland events.
+  * `handle_request` answers one socket request; `_COMMANDS` dispatches it.
+  * Every SQLite call goes through `_db()`, which runs it on a worker thread
+    behind a single lock, so a slow query never stalls the event loop.
 
-  * `Daemon` owns lifecycle only -- sockets, tasks, ordered shutdown.
-  * `_COMMANDS` is the socket protocol's dispatch table; each handler is a
-    small coroutine that takes the request and returns a result dict.
-  * every SQLite call goes through `_db()`, which runs it on a worker thread
-    behind a single lock, so a slow query can never stall the event loop
-    (and with it, evdev reads).
-
-Run standalone with --self-test to sanity-check the environment without
-starting the full daemon, or --version to print the daemon version.
+Run with --self-test to check the environment, or --version.
 """
 
 from __future__ import annotations
@@ -27,22 +19,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import glob
 import logging
 import os
 import signal
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
-import evdev
-from app_launch_attrib import AppLaunchAttributor
-from evdev_reader import EvdevSource
+from audit_log import AuditLog
+from evdev_reader import EvdevSource, scan_inputs
+from events import BindPressed, BurstClosed, ConfigReloaded, HyprEvent, InputEvent
 from hypr_ipc import HyprSocketClient
 from key_counts import key_name
-from keybinds import NavComboMatcher, fetch_keybind_allowlists
+from keybinds import BindKind, BindMatcher, fetch_binds
 from modifiers import MOD_BITS
-from nav_attrib import EpisodeCoalescer, NavAttributor
+from nav_attrib import NavAttribution
 from protocol import (
     PROTOCOL_VERSION,
     ProtocolError,
@@ -59,24 +51,17 @@ SLUG = "omarchy-adoption-tracker"
 
 FLUSH_INTERVAL_S = 2.0
 
-# Backoff for re-fetching the keybind allowlist after `hyprctl binds -j`
-# failed or reported nothing. Tuned for the login race: Hyprland answers on
-# socket2 before it has finished parsing bindings.lua, so the first attempt
-# can legitimately come back empty. Spans ~45s in total, which comfortably
-# covers a cold boot without hammering hyprctl.
-ALLOWLIST_RETRY_DELAYS_S = (1.0, 3.0, 10.0, 30.0)
+# Backoff for re-fetching the binds after `hyprctl binds -j` failed or
+# reported nothing. Spans ~45 s, which covers a cold boot without hammering
+# hyprctl.
+BIND_RETRY_DELAYS_S = (1.0, 3.0, 10.0, 30.0)
 
 # How often the retention sweep is *considered*. Storage.prune_if_due() is
-# the real gate -- it runs at most once per local day -- so this only needs
-# to be frequent enough that a machine left on across midnight still sweeps.
+# the real gate -- it runs at most once per local day.
 PRUNE_CHECK_INTERVAL_S = 3600.0
 
-# Max audit-log lines kept in memory for the panel's `get_log` view.
-AUDIT_LOG_LIMIT = 400
-
-# Ceiling on any single wait during shutdown. The systemd unit's
-# TimeoutStopSec is the outer bound; staying well inside it means we always
-# get to flush and close storage rather than being SIGKILLed mid-write.
+# Ceiling on any single wait during shutdown, well inside the unit's
+# TimeoutStopSec, so storage always gets its final flush.
 SHUTDOWN_TIMEOUT_S = 3.0
 
 log = logging.getLogger(SLUG)
@@ -100,181 +85,108 @@ def socket_path() -> str:
     return os.path.join(runtime_socket_dir(), "daemon.sock")
 
 
-class _Client:
-    """One connected panel/widget. Tracks the stats window that client last
-    asked for, so pushed updates match what it is actually displaying --
-    previously every push carried 'today' regardless, so a panel set to
-    'This week' was overwritten with today's numbers a couple of seconds
-    after opening."""
-
-    def __init__(self, writer: asyncio.StreamWriter):
-        self.writer = writer
-        self.window = "today"
+@dataclass
+class Client:
+    """One connected panel. Pushed stats use the window it last asked for."""
+    writer: asyncio.StreamWriter
+    window: str = "today"
 
 
 class Daemon:
     def __init__(self, db_path: str | None = None) -> None:
         os.makedirs(data_dir(), exist_ok=True)
         self.storage = Storage(db_path or default_db_path())
-        self._db_lock = asyncio.Lock()
-        self.nav_matcher = NavComboMatcher()
-        self.attributor = NavAttributor()
-        self.coalescer = EpisodeCoalescer()
-        self.app_launch_attributor = AppLaunchAttributor()
-        self.clients: dict[asyncio.StreamWriter, _Client] = {}
+        self.audit = AuditLog(self.storage.logging_enabled())
+        self.nav = NavAttribution()
+        self.evdev_source = EvdevSource(self.handle_event, self.audit)
+        self.hypr_client = HyprSocketClient(self.handle_event)
+        self.clients: dict[asyncio.StreamWriter, Client] = {}
         self._client_tasks: set[asyncio.Task] = set()
-        # Background re-fetch of the keybind allowlist; see
-        # _schedule_allowlist_retry. At most one in flight at a time.
-        self._allowlist_retry_task: asyncio.Task | None = None
-        # Audited input activity lives in a bounded in-memory ring that the
-        # panel can read via `get_log` while logging is enabled -- never
-        # persisted, and only logged when logging_enabled is on.
-        self._log_ring: list[str] = []
-        self._log_enabled = self.storage.logging_enabled()
-        self.evdev_source = EvdevSource(
-            self.nav_matcher,
-            on_typing_burst=self._on_typing_burst,
-            on_mouse_activity=self.attributor.note_mouse_activity,
-            on_keyboard_nav_combo=self.attributor.note_keyboard_nav_combo,
-            on_app_launch_keybind_combo=self.app_launch_attributor.note_keybind_press,
-            on_panel_launch_combo=self.app_launch_attributor.note_panel_press,
-            on_cheatsheet_combo=self._on_cheatsheet_combo,
-            logging_enabled=self._log_enabled,
-            on_log=self._on_audit_log,
-        )
-        self.hypr_client = HyprSocketClient(
-            on_nav_event=self._on_nav_event,
-            on_config_reloaded=self._refresh_allowlist,
-            on_openwindow_event=self._on_openwindow_event,
-        )
+        self._binds_task: asyncio.Task | None = None
+        self._db_lock = asyncio.Lock()
         self._stopping = False
 
-    # ------------------------------------------------------------------ db
-
     async def _db(self, fn: Callable, *args):
-        """Runs one Storage call on a worker thread, serialized by a lock.
-
-        Storage is plain synchronous sqlite3. Calling it inline from the
-        event loop meant a slow flush (or a VACUUM) froze evdev reads and
-        every connected panel for its whole duration. The lock keeps sqlite
-        single-user, which is why Storage can safely use
-        check_same_thread=False."""
+        """Runs one Storage call on a worker thread, serialized by a lock, so
+        sqlite stays single-user (why Storage can use check_same_thread=False)."""
         async with self._db_lock:
             return await asyncio.to_thread(fn, *args)
 
-    # -------------------------------------------------------------- inputs
+    # -------------------------------------------------------------- events
 
-    def _on_audit_log(self, line: str) -> None:
-        self._log_ring.append(line)
-        if len(self._log_ring) > AUDIT_LOG_LIMIT:
-            del self._log_ring[: len(self._log_ring) - AUDIT_LOG_LIMIT]
+    def handle_event(self, event: InputEvent | HyprEvent) -> None:
+        handler = _EVENT_HANDLERS.get(type(event))
+        if handler is not None:
+            handler(self, event)
+        self.nav.observe(event)
+        self._count(self.nav.drain(getattr(event, "at", time.monotonic())))
 
-    def _on_typing_burst(self, burst) -> None:
-        self.storage.queue_typing_burst(burst)
+    def _count(self, outcomes: list[str]) -> None:
+        for outcome in outcomes:
+            if outcome.startswith("nav_") and outcome != "nav_unattributed":
+                self.storage.queue_nav_event(outcome[4:], time.time())
+            elif outcome.startswith("launch_"):
+                self.storage.queue_app_launch_event(outcome[7:], time.time())
 
-    def _on_nav_event(self) -> None:
-        episode_ts = self.coalescer.add_event(time.monotonic())
-        if episode_ts is None:
-            return
-        method = self.attributor.attribute(episode_ts)
-        if method is not None:
-            self.storage.queue_nav_event(method, time.time())
+    def _on_bind(self, event: BindPressed) -> None:
+        if BindKind.CHEATSHEET in event.kinds:
+            self.storage.queue_cheatsheet_invocation(time.time())
 
-    def _on_openwindow_event(self) -> None:
-        method = self.app_launch_attributor.on_openwindow(time.monotonic())
-        if method is not None:
-            self.storage.queue_app_launch_event(method, time.time())
+    def _on_burst(self, event: BurstClosed) -> None:
+        self.storage.queue_typing_burst(event.burst)
 
-    def _on_cheatsheet_combo(self, wall_ts: float) -> None:
-        self.storage.queue_cheatsheet_invocation(wall_ts)
+    def _on_config_reloaded(self, event: ConfigReloaded) -> None:
+        if self._binds_task is not None:
+            self._binds_task.cancel()
+        self._binds_task = asyncio.create_task(self.load_binds(), name="binds")
 
-    async def _refresh_allowlist(self) -> None:
-        """Reloads the keybind allowlists, retrying in the background if the
-        answer is unusable.
+    async def load_binds(self) -> None:
+        """Loads Hyprland's binds, retrying while the answer is unusable.
 
-        Called on socket2 connect and on every `configreloaded>>`. Both are
-        races: at login this daemon starts before Hyprland has parsed
-        bindings.lua, and a `hyprctl reload` (Omarchy's theme switcher issues
-        one) can be answered while Hyprland is between bind registrations. In
-        either case `hyprctl binds -j` legitimately reports zero binds. That
-        used to be installed as the live allowlist, after which every
-        keyboard nav combo matched nothing and the split read as ~0% keyboard
-        until the next reload happened to land on a good answer -- silently,
-        with no log line. Now an empty answer never overwrites a populated
-        allowlist, and an empty one is retried instead of accepted."""
-        if not await self._try_refresh_allowlist():
-            self._schedule_allowlist_retry()
-
-    async def _try_refresh_allowlist(self) -> bool:
-        """One attempt. Returns True only if a usable allowlist was installed."""
-        try:
-            allowlists = await fetch_keybind_allowlists(self.hypr_client.signature)
-        except (TimeoutError, OSError) as exc:
-            log.warning("keybind allowlist refresh failed (%s); keeping the "
-                        "previous %d bind(s)", exc, self.nav_matcher.bind_count)
-            return False
-        if not any(allowlists.values()):
-            log.warning("hyprctl binds -j reported no binds at all; keeping the "
-                        "previous %d bind(s) rather than disabling keyboard-nav "
-                        "attribution", self.nav_matcher.bind_count)
-            return False
-        self.nav_matcher.update_allowlist(allowlists["nav"])
-        self.nav_matcher.update_app_launch_allowlist(allowlists["app_launch"])
-        self.nav_matcher.update_panel_launch_allowlist(allowlists["panel_launch"])
-        self.nav_matcher.update_cheatsheet_allowlist(allowlists["cheatsheet"])
-        # info, not debug: an allowlist that silently went empty was invisible
-        # in the journal for a whole session. This runs once per config
-        # reload, so it costs nothing to say out loud.
-        log.info("allowlists: nav=%d app=%d panel=%d cheatsheet=%d",
-                 *(len(allowlists[k]) for k in
-                   ("nav", "app_launch", "panel_launch", "cheatsheet")))
-        return True
-
-    def _schedule_allowlist_retry(self) -> None:
-        """Retries out-of-band. _refresh_allowlist is awaited from the
-        Hyprland read loop *before* it starts reading, so sleeping inline
-        would delay every nav event behind it -- and nav attribution is
-        timing-correlated, so a late read is a wrong read."""
-        task = self._allowlist_retry_task
-        if task is not None and not task.done():
-            return
-        self._allowlist_retry_task = asyncio.create_task(
-            self._retry_allowlist(), name="allowlist-retry")
-
-    async def _retry_allowlist(self) -> None:
-        for delay in ALLOWLIST_RETRY_DELAYS_S:
+        Runs on socket2 connect and on every `configreloaded>>`. Both race
+        Hyprland: at login it answers before it has parsed its config, and a
+        `hyprctl reload` can be answered between bind registrations, so zero
+        binds is a legitimate early answer. Installing it would attribute no
+        navigation to the keyboard; an empty answer is retried instead and
+        never replaces a loaded set."""
+        for attempt, delay in enumerate((0.0, *BIND_RETRY_DELAYS_S), start=1):
             await asyncio.sleep(delay)
-            if self._stopping:
+            try:
+                binds = BindMatcher.from_binds(await fetch_binds(self.hypr_client.signature))
+            except (TimeoutError, OSError) as exc:
+                log.warning("loading binds failed (attempt %d): %s", attempt, exc)
+                continue
+            if len(binds):
+                self.evdev_source.binds = binds
+                log.info("loaded %d bind(s)", len(binds))
                 return
-            if await self._try_refresh_allowlist():
-                return
-        if self.nav_matcher.bind_count == 0:
-            log.error("no keybinds loaded after %d attempts -- keyboard "
-                      "navigation cannot be attributed and the split will read "
-                      "as ~0%% keyboard. Reload your Hyprland config "
-                      "(hyprctl reload) to retry.",
-                      len(ALLOWLIST_RETRY_DELAYS_S) + 1)
+            log.warning("hyprctl binds -j reported no binds (attempt %d)", attempt)
+        if not len(self.evdev_source.binds):
+            log.error("no binds loaded: keyboard navigation cannot be attributed. "
+                      "Reload the Hyprland config (hyprctl reload) to retry.")
 
-    # ------------------------------------------------------------- periodic
+    # --------------------------------------------------------------- flush
+
+    async def flush(self) -> None:
+        """Writes what accumulated since the last flush and pushes fresh
+        stats to every client if anything they show changed."""
+        self.evdev_source.check_idle()
+        self._count(self.nav.drain(time.monotonic()))
+        self.storage.queue_key_counts(self.evdev_source.drain_key_counts())
+        if not self.storage.has_pending():
+            return
+        if await self._db(self.storage.flush):
+            await self.push_stats()
 
     async def _flush_loop(self) -> None:
         while not self._stopping:
             await asyncio.sleep(FLUSH_INTERVAL_S)
-            burst = self.evdev_source.check_idle()
-            if burst is not None:
-                self.storage.queue_typing_burst(burst)
-            self.storage.queue_key_counts(self.evdev_source.drain_key_counts())
-            if not self.storage.has_pending():
-                continue
             try:
-                wrote = await self._db(self.storage.flush)
+                await self.flush()
             except StorageClosed:
                 return
             except Exception:
                 log.exception("flush failed; dropping this batch")
-                continue
-            if wrote:
-                await self._push_stats_update()
 
     async def _prune_loop(self) -> None:
         while not self._stopping:
@@ -289,91 +201,73 @@ class Daemon:
                     log.info("retention sweep removed %d raw rows", removed)
             await asyncio.sleep(PRUNE_CHECK_INTERVAL_S)
 
-    async def _push_stats_update(self) -> None:
-        if not self.clients:
-            return
-        # One query per distinct window in use, not one per client.
-        windows = {client.window for client in self.clients.values()}
+    async def push_stats(self) -> None:
+        """Sends each client the stats for its own window, one query per
+        distinct window."""
         payloads: dict[str, bytes] = {}
-        for window in windows:
+        for window in {client.window for client in self.clients.values()}:
             try:
-                state = await self._db(self.storage.get_stats, window)
+                state = await self._stats(window)
             except StorageClosed:
                 return
-            except Exception:
-                log.exception("stats push failed for window %r", window)
-                continue
-            state["logging_enabled"] = self._log_enabled
-            state["input_health"] = self.evdev_source.health()
-            payloads[window] = (dumps(event("stats_update", state)) + "\n").encode("utf-8")
-
+            payloads[window] = (dumps(event("stats_update", state)) + "\n").encode()
         for client in list(self.clients.values()):
-            payload = payloads.get(client.window)
-            if payload is None:
-                continue
-            await self._write(client.writer, payload)
+            if client.window in payloads:  # a client may connect mid-push
+                await self._write(client.writer, payloads[client.window])
 
-    async def _write(self, writer: asyncio.StreamWriter, payload: bytes) -> bool:
+    async def _stats(self, window: str) -> dict:
+        stats = await self._db(self.storage.get_stats, window)
+        stats["logging_enabled"] = self.audit.enabled
+        stats["input_health"] = self.evdev_source.health()
+        return stats
+
+    async def _write(self, writer: asyncio.StreamWriter, payload: bytes) -> None:
         try:
             writer.write(payload)
             await writer.drain()
-            return True
         except (ConnectionError, OSError, RuntimeError):
             self.clients.pop(writer, None)
-            return False
 
-    # -------------------------------------------------------------- clients
+    # ------------------------------------------------------------- clients
+
+    async def handle_request(self, message: dict, client: Client) -> dict:
+        """Answers one decoded request; never raises."""
+        try:
+            request = parse_request(message)
+            result = await _COMMANDS[request.command](self, client, **request.params)
+            return response(request.id, True, result)
+        except ProtocolError as exc:
+            return response(message.get("id"), False, code=exc.code, message=str(exc))
+        except StorageClosed:
+            return response(message.get("id"), False, code="shutting_down",
+                            message="Daemon is shutting down")
+        except Exception as exc:
+            log.exception("command %r failed", message.get("command"))
+            return response(message.get("id"), False, code="internal_error",
+                            message=f"{type(exc).__name__}: {exc}")
 
     async def _handle_client(self, reader: asyncio.StreamReader,
                              writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
-        if task is not None:
-            self._client_tasks.add(task)
-        client = _Client(writer)
-        self.clients[writer] = client
+        self._client_tasks.add(task)
+        client = self.clients[writer] = Client(writer)
         try:
-            while True:
-                line = await reader.readline()
-                if not line:
-                    break
+            while line := await reader.readline():
                 message = parse_line(line.decode("utf-8", errors="replace"))
-                if message is None:
-                    continue
-                await self._process_message(message, client)
+                if message is not None:
+                    reply = await self.handle_request(message, client)
+                    await self._write(writer, (dumps(reply) + "\n").encode())
         except (ConnectionError, OSError, asyncio.CancelledError):
             pass
-        except Exception:
-            # A handler bug must cost one client, never the whole service.
-            log.exception("client handler failed")
         finally:
             self.clients.pop(writer, None)
-            if task is not None:
-                self._client_tasks.discard(task)
+            self._client_tasks.discard(task)
             with contextlib.suppress(OSError, RuntimeError):
                 writer.close()
 
-    async def _process_message(self, message: dict, client: _Client) -> None:
-        try:
-            request = parse_request(message)
-            payload = await _COMMANDS[request.command](self, client, **request.params)
-            result = response(request.id, True, payload)
-        except ProtocolError as exc:
-            result = response(message.get("id"), False, code=exc.code, message=str(exc))
-        except StorageClosed:
-            result = response(message.get("id"), False, code="shutting_down",
-                              message="Daemon is shutting down")
-        except Exception as exc:
-            # A handler bug costs one request, never the connection.
-            log.exception("command %r failed", message.get("command"))
-            result = response(message.get("id"), False, code="internal_error",
-                              message=f"{type(exc).__name__}: {exc}")
-        await self._write(client.writer, (dumps(result) + "\n").encode("utf-8"))
-
-    # ------------------------------------------------------------ lifecycle
+    # ----------------------------------------------------------- lifecycle
 
     async def run(self) -> None:
-        await self._refresh_allowlist()
-
         sock_path = socket_path()
         os.makedirs(os.path.dirname(sock_path), mode=0o700, exist_ok=True)
         if os.path.exists(sock_path):
@@ -394,25 +288,16 @@ class Daemon:
             asyncio.create_task(self.hypr_client.run(), name="hypr"),
             asyncio.create_task(self._flush_loop(), name="flush"),
             asyncio.create_task(self._prune_loop(), name="prune"),
+            asyncio.create_task(self._report_input_access(), name="input-check"),
         ]
-
-        # Held in `tasks` so it cannot be garbage-collected mid-flight and
-        # so shutdown cancels it like every other worker.
-        tasks.append(asyncio.create_task(
-            self._report_input_access(), name="input-check"))
-
         try:
             await stop_event.wait()
         finally:
             await self._shutdown(server, tasks, sock_path)
 
     async def _report_input_access(self) -> None:
-        """Logs the input-access verdict shortly after the first rescan.
-
-        Without membership of the `input` group most /dev/input/event* nodes
-        are EACCES. The daemon then runs perfectly happily and measures
-        nothing at all, which reads downstream as an empty widget rather than
-        a permissions problem -- so say it plainly, once, in the journal."""
+        """Says once, in the journal, when no keyboard is readable: without
+        the `input` group the daemon runs happily and measures nothing."""
         await asyncio.sleep(2.0)
         health = self.evdev_source.health()
         if health["keyboards"] > 0:
@@ -426,50 +311,35 @@ class Daemon:
             health["blocked"], health["total"])
 
     async def _shutdown(self, server, tasks, sock_path: str) -> None:
-        """Ordered shutdown. The order matters: everything that could still
-        touch storage has to be stopped *before* storage closes. Closing
-        storage first is what produced the `sqlite3.ProgrammingError: Cannot
-        operate on a closed database` crash-loop -- an in-flight `records`
-        request landed after close and took the service down with it."""
+        """Stops everything that can touch storage before storage closes; a
+        request landing after close must get `shutting_down`, not crash."""
         self._stopping = True
 
-        # 1. stop accepting new connections. `server.close()` only stops the
-        #    listener; it does NOT touch established connections.
+        # 1. Stop accepting connections. This does not touch open ones.
         server.close()
 
-        # 2. cancel the live client handlers. This has to happen BEFORE
-        #    `wait_closed()`: on Python 3.12+ that call waits for every
-        #    handler to finish, and ours sit blocked in `readline()` forever,
-        #    so awaiting it first hung the whole shutdown until systemd's
-        #    TimeoutStopSec fired and SIGKILLed us -- which is why storage
-        #    never got its clean flush on restart.
+        # 2. Cancel the client handlers before wait_closed(): since Python
+        #    3.12 it waits for every handler, and ours block in readline().
         for task in list(self._client_tasks):
             task.cancel()
         if self._client_tasks:
             await asyncio.gather(*self._client_tasks, return_exceptions=True)
         self.clients.clear()
-
-        # Bounded: a wedged transport must not outlive TimeoutStopSec.
         with contextlib.suppress(Exception):
             await asyncio.wait_for(server.wait_closed(), SHUTDOWN_TIMEOUT_S)
 
-        # 3. stop the producers.
+        # 3. Stop the producers, including an in-flight bind load.
         self.evdev_source.stop()
         self.hypr_client.stop()
-        # Not in `tasks`: it is created on demand by a config reload, so it
-        # has to be cancelled explicitly or it outlives the event loop.
-        if self._allowlist_retry_task is not None:
-            self._allowlist_retry_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._allowlist_retry_task
+        if self._binds_task is not None:
+            tasks.append(self._binds_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-        # 4. only now is it safe to drain and close storage.
-        burst = self.evdev_source.flush_typing()
-        if burst is not None:
-            self.storage.queue_typing_burst(burst)
+        # 4. Only now drain into storage and close it.
+        self.evdev_source.flush_typing()
+        self._count(self.nav.drain(float("inf")))
         self.storage.queue_key_counts(self.evdev_source.drain_key_counts())
         with contextlib.suppress(Exception):
             self.storage.flush()
@@ -483,39 +353,31 @@ class Daemon:
 # --------------------------------------------------------------- commands
 #
 # One coroutine per socket command, called with the parameters
-# protocol.parse_request validated. Each returns the `result` dict; errors
-# are raised and turned into a protocol error response by _process_message.
+# protocol.parse_request validated. Each returns the `result` dict.
 
-async def _cmd_hello(daemon: Daemon, client: _Client) -> dict:
+async def _cmd_hello(daemon: Daemon, client: Client) -> dict:
     return {"protocol": PROTOCOL_VERSION, "daemon_version": DAEMON_VERSION}
 
 
-async def _cmd_stats(daemon: Daemon, client: _Client, window: str) -> dict:
+async def _cmd_stats(daemon: Daemon, client: Client, window: str) -> dict:
     client.window = window
-    stats = await daemon._db(daemon.storage.get_stats, client.window)
-    # tack the runtime flags onto the stats so the panel can render the
-    # toggle's initial state and the input-access banner on connect, without
-    # extra round-trips.
-    stats["logging_enabled"] = daemon._log_enabled
-    stats["input_health"] = daemon.evdev_source.health()
-    return stats
+    return await daemon._stats(window)
 
 
-async def _cmd_records(daemon: Daemon, client: _Client) -> dict:
+async def _cmd_records(daemon: Daemon, client: Client) -> dict:
     return await daemon._db(daemon.storage.get_records)
 
 
-async def _cmd_history(daemon: Daemon, client: _Client, days: int) -> dict:
+async def _cmd_history(daemon: Daemon, client: Client, days: int) -> dict:
     return await daemon._db(daemon.storage.get_daily_history, days)
 
 
-async def _cmd_key_heatmap(daemon: Daemon, client: _Client, window: str,
+async def _cmd_key_heatmap(daemon: Daemon, client: Client, window: str,
                            device: str | None) -> dict:
     heatmap = await daemon._db(daemon.storage.get_key_heatmap, window, device)
     for key in heatmap["keys"]:
         key["name"] = key_name(key["code"])
-    # A keyboard plugged in but not yet typed on in this window is still a
-    # filter the user wants to pick, so it is listed with 0 presses.
+    # A keyboard plugged in but not yet typed on is still a filter to offer.
     seen = {d["name"] for d in heatmap["devices"]}
     heatmap["devices"].extend(
         {"name": name, "count": 0}
@@ -524,27 +386,20 @@ async def _cmd_key_heatmap(daemon: Daemon, client: _Client, window: str,
     return heatmap
 
 
-async def _cmd_get_log(daemon: Daemon, client: _Client, limit: int) -> dict:
-    ring = daemon._log_ring
-    return {
-        "logging_enabled": daemon._log_enabled,
-        "total": len(ring),
-        "lines": ring[-limit:],
-    }
+async def _cmd_get_log(daemon: Daemon, client: Client, limit: int) -> dict:
+    return {"logging_enabled": daemon.audit.enabled, "total": len(daemon.audit),
+            "lines": daemon.audit.tail(limit)}
 
 
-async def _cmd_set_logging(daemon: Daemon, client: _Client, enabled: bool) -> dict:
-    daemon._log_enabled = enabled
+async def _cmd_set_logging(daemon: Daemon, client: Client, enabled: bool) -> dict:
     await daemon._db(daemon.storage.set_logging_enabled, enabled)
-    daemon.evdev_source.logging_enabled = enabled
-    if not enabled:
-        daemon._log_ring.clear()
-    return {"logging_enabled": daemon._log_enabled}
+    daemon.audit.set_enabled(enabled)
+    return {"logging_enabled": enabled}
 
 
-async def _cmd_set_mouse_weight(daemon: Daemon, client: _Client, value: float) -> dict:
+async def _cmd_set_mouse_weight(daemon: Daemon, client: Client, value: float) -> dict:
     weight = await daemon._db(daemon.storage.set_mouse_weight, value)
-    await daemon._push_stats_update()  # widgets re-render the split
+    await daemon.push_stats()  # every panel re-renders the split
     return {"mouse_weight": weight}
 
 
@@ -559,51 +414,41 @@ _COMMANDS: dict[str, Callable[..., Awaitable[dict]]] = {
     "set_mouse_weight": _cmd_set_mouse_weight,
 }
 
+# What the daemon itself does with an event, besides nav attribution.
+_EVENT_HANDLERS: dict[type, Callable[[Daemon, object], None]] = {
+    BindPressed: Daemon._on_bind,
+    BurstClosed: Daemon._on_burst,
+    ConfigReloaded: Daemon._on_config_reloaded,
+}
+
 
 # -------------------------------------------------------------- self-test
 
 def self_test() -> bool:
     ok = True
-
-    # This used to pass as long as ANY node opened -- including a power
-    # button or a "System Control" node -- so a session locked out of every
-    # real keyboard still got a green "self-test: OK" while measuring
-    # nothing. The check is now specifically for a readable keyboard.
     try:
-        all_paths = sorted(glob.glob("/dev/input/event*"))
-        readable = evdev.list_devices()
-        keyboards = []
-        for path in readable:
-            try:
-                dev = evdev.InputDevice(path)
-                keys = dev.capabilities().get(evdev.ecodes.EV_KEY, ())
-                if all(code in keys for code in
-                       (evdev.ecodes.KEY_A, evdev.ecodes.KEY_S, evdev.ecodes.KEY_SPACE)):
-                    keyboards.append(dev.name)
-                dev.close()
-            except OSError:
-                continue
-
-        print(f"self-test: input devices: {len(readable)}/{len(all_paths)} readable, "
-              f"{len(keyboards)} keyboard(s)")
+        scan = scan_inputs()
+        keyboards = [info.name for _, _, info in scan.devices if info.keyboard]
+        for _, device, _ in scan.devices:
+            device.close()
+        print(f"self-test: input devices: {scan.total - scan.blocked}/{scan.total} "
+              f"readable, {len(keyboards)} keyboard(s)")
         for name in keyboards:
             print(f"self-test:   keyboard: {name}")
-
         if not keyboards:
-            blocked = len(all_paths) - len(readable)
-            print(f"self-test: no readable keyboard ({blocked} device(s) blocked). "
+            print(f"self-test: no readable keyboard ({scan.blocked} device(s) blocked). "
                   f"Nothing can be measured.", file=sys.stderr)
-            print(f"self-test: fix with:  sudo usermod -aG input {os.environ.get('USER', '$USER')}"
-                  f"   then log out and back in.", file=sys.stderr)
+            print(f"self-test: fix with:  sudo usermod -aG input "
+                  f"{os.environ.get('USER', '$USER')}   then log out and back in.",
+                  file=sys.stderr)
             ok = False
-    except Exception as exc:  # noqa: BLE001 -- self-test wants to report, not crash
+    except Exception as exc:  # noqa: BLE001 -- self-test reports, never crashes
         print(f"self-test: evdev check failed: {exc}", file=sys.stderr)
         ok = False
 
     try:
         os.makedirs(data_dir(), exist_ok=True)
-        store = Storage(default_db_path())
-        store.close()
+        Storage(default_db_path()).close()
     except Exception as exc:  # noqa: BLE001
         print(f"self-test: sqlite schema check failed: {exc}", file=sys.stderr)
         ok = False

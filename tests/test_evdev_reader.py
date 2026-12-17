@@ -1,419 +1,260 @@
+"""What the input reader reports for raw evdev events, and which devices it reads."""
+
 import asyncio
 
 import evdev_reader as mod
 import pytest
+from audit_log import AuditLog
 from evdev import ecodes as e
-from evdev_reader import EvdevSource
-from keybinds import NavComboMatcher
+from evdev_reader import DeviceInfo, EvdevSource, InputScan
+from events import BindPressed, BurstClosed, PointerMoved
+from keybinds import BindKind, BindMatcher
+
+KB, MOUSE, PAD = "/dev/input/event1", "/dev/input/event2", "/dev/input/event3"
 
 
 class FakeEvent:
     def __init__(self, type_, code, value):
-        self.type = type_
-        self.code = code
-        self.value = value
+        self.type, self.code, self.value = type_, code, value
 
 
-def make_source():
-    calls = {"mouse": [], "typing": [], "kbd_nav": [], "app_launch": [], "panel_launch": [],
-             "cheatsheet": []}
-    source = EvdevSource(
-        nav_matcher=NavComboMatcher(),  # required by the key-modifier path
-        on_typing_burst=calls["typing"].append,
-        on_mouse_activity=lambda ts: calls["mouse"].append(ts),
-        on_keyboard_nav_combo=lambda ts: calls["kbd_nav"].append(ts),
-        on_app_launch_keybind_combo=lambda ts: calls["app_launch"].append(ts),
-        on_panel_launch_combo=lambda ts: calls["panel_launch"].append(ts),
-        on_cheatsheet_combo=lambda ts: calls["cheatsheet"].append(ts),
-    )
-    return source, calls
+def _bind(key, modmask=64, dispatcher="movefocus", description=""):
+    return {"modmask": modmask, "key": key, "keycode": 0, "dispatcher": dispatcher,
+            "description": description, "mouse": False, "submap": ""}
 
 
-def test_button_press_counts_but_release_does_not():
-    source, calls = make_source()
-    source._handle_event(FakeEvent(e.EV_KEY, e.BTN_LEFT, 1))
-    assert len(calls["mouse"]) == 1
-    source._handle_event(FakeEvent(e.EV_KEY, e.BTN_LEFT, 0))
-    assert len(calls["mouse"]) == 1  # release is not a second action
+BINDS = BindMatcher.from_binds([
+    _bind("LEFT"),
+    _bind("RETURN", dispatcher="exec"),
+    _bind("SPACE", description="Apps"),
+    _bind("K", dispatcher="exec", description="Keybindings"),
+])
 
 
-def test_pointer_motion_is_ignored():
-    # deliberate: cursor movement must not pollute the keyboard/mouse split
-    source, calls = make_source()
-    for _ in range(100):
-        source._handle_event(FakeEvent(e.EV_REL, e.REL_X, 20))
-        source._handle_event(FakeEvent(e.EV_REL, e.REL_Y, -20))
-    assert calls["mouse"] == []
-
-
-def test_wheel_scroll_counts_as_activity():
-    source, calls = make_source()
-    source._handle_event(FakeEvent(e.EV_REL, e.REL_WHEEL, 1))
-    source._handle_event(FakeEvent(e.EV_REL, e.REL_WHEEL, -1))
-    source._handle_event(FakeEvent(e.EV_REL, e.REL_HWHEEL, 1))
-    if hasattr(e, "REL_WHEEL_HI_RES"):
-        source._handle_event(FakeEvent(e.EV_REL, e.REL_WHEEL_HI_RES, 120))
-    assert len(calls["mouse"]) == 3 + (1 if hasattr(e, "REL_WHEEL_HI_RES") else 0)
-
-
-def make_source_with_matcher():
-    calls = {"mouse": [], "typing": [], "kbd_nav": [], "app_launch": [], "panel_launch": [],
-             "cheatsheet": []}
-    matcher = NavComboMatcher()
-    matcher.update_allowlist({(64, "LEFT")})
-    matcher.update_app_launch_allowlist({(64, "RETURN")})
-    matcher.update_panel_launch_allowlist({(64, "SPACE")})
-    matcher.update_cheatsheet_allowlist({(64, "K")})
-    source = EvdevSource(
-        nav_matcher=matcher,
-        on_typing_burst=calls["typing"].append,
-        on_mouse_activity=lambda ts: calls["mouse"].append(ts),
-        on_keyboard_nav_combo=lambda ts: calls["kbd_nav"].append(ts),
-        on_app_launch_keybind_combo=lambda ts: calls["app_launch"].append(ts),
-        on_panel_launch_combo=lambda ts: calls["panel_launch"].append(ts),
-        on_cheatsheet_combo=lambda ts: calls["cheatsheet"].append(ts),
-    )
-    return source, calls
-
-
-def test_app_launch_keybind_combo_fires_app_launch_callback():
-    source, calls = make_source_with_matcher()
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_LEFTMETA, 1))
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_ENTER, 1))
-    assert len(calls["app_launch"]) == 1
-    assert calls["kbd_nav"] == []
-    assert calls["panel_launch"] == []
-
-
-def test_panel_launch_combo_fires_panel_launch_callback():
-    source, calls = make_source_with_matcher()
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_LEFTMETA, 1))
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_SPACE, 1))
-    assert len(calls["panel_launch"]) == 1
-    assert calls["app_launch"] == []
-    assert calls["kbd_nav"] == []
-
-
-def test_nav_combo_does_not_arm_app_launch_or_panel_channels():
-    source, calls = make_source_with_matcher()
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_LEFTMETA, 1))
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_LEFT, 1))
-    assert len(calls["kbd_nav"]) == 1
-    assert calls["app_launch"] == []
-    assert calls["panel_launch"] == []
-    assert calls["cheatsheet"] == []
-
-
-def test_super_k_fires_cheatsheet_callback_only():
-    source, calls = make_source_with_matcher()
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_LEFTMETA, 1))
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_K, 1))
-    assert len(calls["cheatsheet"]) == 1
-    assert calls["kbd_nav"] == []
-    assert calls["app_launch"] == []
-    assert calls["panel_launch"] == []
-
-
-def test_cheatsheet_requires_super_held():
-    source, calls = make_source_with_matcher()
-    # bare K while typing -- no modifier held, never counts as a cheatsheet
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_K, 1))
-    assert calls["cheatsheet"] == []
-
-
-def test_cheatsheet_auto_repeat_is_excluded():
-    source, calls = make_source_with_matcher()
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_LEFTMETA, 1))
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_K, 1))
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_K, 2))  # hold auto-repeat
-    assert len(calls["cheatsheet"]) == 1
-
-
-# ---------------------------------------------------------------------------
-# Trackpad (multitouch / protocol B) two-finger scroll detection
-# ---------------------------------------------------------------------------
-
-# A two-finger scroll is delivered as >=2 concurrently active ABS_MT slots
-# whose (slot, tracking_id, position) coordinates move together. The detector
-# looks for >=2 active fingerprints whose accumulated movement crosses the
-# SCROLL_THRESHOLD -- that is a deliberate scroll gesture, distinct from a
-# single-finger cursor drag (which is excluded, like REL_X/REL_Y).
-
-
-def _scenario_source():
-    calls = {"mouse": [], "typing": [], "kbd_nav": [], "app_launch": [],
-             "panel_launch": [], "cheatsheet": []}
-    source = mod.EvdevSource(
-        nav_matcher=None,
-        on_typing_burst=calls["typing"].append,
-        on_mouse_activity=lambda ts: calls["mouse"].append(ts),
-        on_keyboard_nav_combo=lambda ts: calls["kbd_nav"].append(ts),
-        on_app_launch_keybind_combo=lambda ts: calls["app_launch"].append(ts),
-        on_panel_launch_combo=lambda ts: calls["panel_launch"].append(ts),
-        on_cheatsheet_combo=lambda ts: calls["cheatsheet"].append(ts),
-    )
-    return source, calls
-
-
-def _feed_abs(source, path, events):
-    # Real devices are enrolled by EvdevSource._discover after a capability
-    # check; driving _handle_event directly means doing that enrollment here.
-    source.register_trackpad(path)
-    for type_, code, value in events:
-        source._handle_event(FakeEvent(type_, code, value), path)
-
-
-def _two_finger_scroll(source, path, from_y=100, to_y=300, steps=5):
-    """Touch down two fingers, drag them both down `to_y-from_y` units."""
-    S, T, Y = mod._ABS_MT_SLOT, mod._ABS_MT_TRACKING_ID, mod._ABS_MT_POSITION_Y
-    X = mod._ABS_MT_POSITION_X
+def make_source(logging=False):
     events = []
-    # slot 0 finger 1 down
-    events += [(e.EV_ABS, S, 0), (e.EV_ABS, T, 100), (e.EV_ABS, X, 10), (e.EV_ABS, Y, from_y)]
-    # slot 1 finger 2 down
-    events += [(e.EV_ABS, S, 1), (e.EV_ABS, T, 200), (e.EV_ABS, X, 30), (e.EV_ABS, Y, from_y)]
-    # drag both fingers down in steps
-    for i in range(1, steps + 1):
-        y = from_y + int((to_y - from_y) * i / steps)
-        events += [(e.EV_ABS, S, 0), (e.EV_ABS, Y, y)]
-        events += [(e.EV_ABS, S, 1), (e.EV_ABS, Y, y)]
-    _feed_abs(source, path, events)
+    audit = AuditLog(logging)
+    source = EvdevSource(events.append, audit)
+    source.binds = BINDS
+    source.attach(KB, DeviceInfo("DH747 W Corne Consumer Control", True))
+    source.attach(MOUSE, DeviceInfo("Mouse", False))
+    source.attach(PAD, DeviceInfo("Touchpad", False, (12, 12)))
+    return source, events, audit
 
 
-def test_two_finger_trackpad_scroll_counts_as_mouse_activity():
-    source, calls = _scenario_source()
-    # EP is just an opaque path label; the detector is per-device.
-    _two_finger_scroll(source, "/dev/input/eventX", from_y=100, to_y=400, steps=8)
-    assert len(calls["mouse"]) >= 1
-
-
-def test_single_finger_trackpad_drag_does_not_count():
-    source, calls = _scenario_source()
-    S, T, Y = mod._ABS_MT_SLOT, mod._ABS_MT_TRACKING_ID, mod._ABS_MT_POSITION_Y
-    X = mod._ABS_MT_POSITION_X
-    events = [
-        (e.EV_ABS, S, 0), (e.EV_ABS, T, 100), (e.EV_ABS, X, 10), (e.EV_ABS, Y, 100),
-    ]
-    for y in range(110, 501, 10):
-        events.append((e.EV_ABS, S, 0))
-        events.append((e.EV_ABS, Y, y))
-    _feed_abs(source, "/dev/input/eventY", events)
-    # single finger moving the cursor is NOT navigation, matching REL_X/REL_Y
-    assert calls["mouse"] == []
-
-
-def test_trackpad_scroll_requires_two_active_fingers_not_lift_offset():
-    source, calls = _scenario_source()
-    S, T, Y = mod._ABS_MT_SLOT, mod._ABS_MT_TRACKING_ID, mod._ABS_MT_POSITION_Y
-    X = mod._ABS_MT_POSITION_X
-    # two fingers down, huge initial offset positions (hardware may deliver a
-    # big first delta) -- must not fire because only one finger moved at a time
-    events = [
-        (e.EV_ABS, S, 0), (e.EV_ABS, T, 100), (e.EV_ABS, X, 10), (e.EV_ABS, Y, 100),
-        (e.EV_ABS, S, 1), (e.EV_ABS, T, 200), (e.EV_ABS, X, 30), (e.EV_ABS, Y, 50),
-    ]
-    _feed_abs(source, "/dev/input/eventZ", events)
-    assert calls["mouse"] == []
-
-
-# ---------------------------------------------------------------------------
-# Audit logging
-# ---------------------------------------------------------------------------
-
-
-def test_logging_disabled_by_default_no_lines_emitted():
-    calls = {"mouse": [], "typing": [], "kbd_nav": [], "app_launch": [],
-             "panel_launch": [], "cheatsheet": []}
-    logged = []
-    source = mod.EvdevSource(
-        nav_matcher=None,
-        on_typing_burst=calls["typing"].append,
-        on_mouse_activity=lambda ts: calls["mouse"].append(ts),
-        on_keyboard_nav_combo=lambda ts: calls["kbd_nav"].append(ts),
-        on_app_launch_keybind_combo=lambda ts: calls["app_launch"].append(ts),
-        on_panel_launch_combo=lambda ts: calls["panel_launch"].append(ts),
-        on_cheatsheet_combo=lambda ts: calls["cheatsheet"].append(ts),
-        logging_enabled=False,
-        on_log=logged.append,
-    )
-    source._handle_event(FakeEvent(e.EV_KEY, e.BTN_LEFT, 1), "/dev/input/eventA")
-    source._handle_event(FakeEvent(e.EV_REL, e.REL_WHEEL, -1), "/dev/input/eventA")
-    assert logged == []
-
-
-def test_logging_reports_mouse_click_wheel_and_trackpad():
-    calls = {"mouse": [], "typing": [], "kbd_nav": [], "app_launch": [],
-             "panel_launch": [], "cheatsheet": []}
-    logged = []
-    source = mod.EvdevSource(
-        nav_matcher=None,
-        on_typing_burst=calls["typing"].append,
-        on_mouse_activity=lambda ts: calls["mouse"].append(ts),
-        on_keyboard_nav_combo=lambda ts: calls["kbd_nav"].append(ts),
-        on_app_launch_keybind_combo=lambda ts: calls["app_launch"].append(ts),
-        on_panel_launch_combo=lambda ts: calls["panel_launch"].append(ts),
-        on_cheatsheet_combo=lambda ts: calls["cheatsheet"].append(ts),
-        logging_enabled=True,
-        on_log=logged.append,
-    )
-    source._handle_event(FakeEvent(e.EV_KEY, e.BTN_LEFT, 1), "/dev/input/eventCmd")
-    assert any("mouse:click" in line for line in logged)
-    source._handle_event(FakeEvent(e.EV_REL, e.REL_WHEEL, -1), "/dev/input/eventCmd")
-    assert any("mouse:wheel" in line for line in logged)
-    _two_finger_scroll(source, "/dev/input/eventPad", from_y=100, to_y=400, steps=8)
-    assert any("trackpad-scroll" in line for line in logged)
-
-
-def test_logging_reports_keyboard_keystrokes():
-    calls = {"mouse": [], "typing": [], "kbd_nav": [], "app_launch": [],
-             "panel_launch": [], "cheatsheet": []}
-    logged = []
-    matcher = NavComboMatcher()
-    source = mod.EvdevSource(
-        nav_matcher=matcher,
-        on_typing_burst=calls["typing"].append,
-        on_mouse_activity=lambda ts: calls["mouse"].append(ts),
-        on_keyboard_nav_combo=lambda ts: calls["kbd_nav"].append(ts),
-        on_app_launch_keybind_combo=lambda ts: calls["app_launch"].append(ts),
-        on_panel_launch_combo=lambda ts: calls["panel_launch"].append(ts),
-        on_cheatsheet_combo=lambda ts: calls["cheatsheet"].append(ts),
-        logging_enabled=True,
-        on_log=logged.append,
-    )
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_A, 1), "/dev/input/eventKB")
-    source._handle_event(FakeEvent(e.EV_KEY, e.KEY_A, 0), "/dev/input/eventKB")
-    assert any("key" in line for line in logged)
-    assert not any("mouse:click" in line for line in logged)
-
-
-# ---------------------------------------------------------------------------
-# Per-key press counts
-# ---------------------------------------------------------------------------
-
-class _ReadableDevice:
-    def __init__(self, events):
-        self._events = events
-
-    async def async_read_loop(self):
-        for event in self._events:
-            yield event
-
-    def close(self):
-        pass
-
-
-def test_key_presses_are_counted_under_the_keyboard_label(monkeypatch):
-    """A keyboard's "Consumer Control" sibling node counts under the
-    keyboard's own name, and mouse buttons never enter the key counts."""
-    source, calls = make_source()
-    events = [FakeEvent(e.EV_KEY, e.KEY_A, 1), FakeEvent(e.EV_KEY, e.KEY_A, 2),
-              FakeEvent(e.EV_KEY, e.KEY_A, 0), FakeEvent(e.EV_KEY, e.BTN_LEFT, 1)]
-    monkeypatch.setattr(source, "_discover", lambda: [
-        ("/dev/input/event7", _ReadableDevice(events), None, False,
-         "DH747 W Corne Consumer Control")])
-
-    async def scenario():
-        task = asyncio.create_task(source.run())
-        for _ in range(200):
-            if calls["mouse"]:          # the last event has been handled
-                break
-            await asyncio.sleep(0.01)
-        source.stop()
-        task.cancel()
-
-    asyncio.run(scenario())
-    assert source.drain_key_counts() == {("DH747 W Corne", e.KEY_A, 0): 1}
-
-
-def _press(source, path, *codes):
+def press(source, path, *codes, value=1):
     for code in codes:
-        source._handle_event(FakeEvent(e.EV_KEY, code, 1), path)
+        source.feed(path, FakeEvent(e.EV_KEY, code, value))
 
 
-def test_a_modifier_press_counts_with_the_other_modifiers_held():
-    source, _ = make_source()
-    source._device_labels["kb"] = "KB"
-    _press(source, "kb", e.KEY_LEFTCTRL, e.KEY_LEFTSHIFT, e.KEY_T)
-    assert source.drain_key_counts() == {
-        ("KB", e.KEY_LEFTCTRL, 0): 1, ("KB", e.KEY_LEFTSHIFT, 2): 1, ("KB", e.KEY_T, 3): 1}
+def kinds(events):
+    return [event.kinds for event in events if isinstance(event, BindPressed)]
 
 
-class _Unplugged(_ReadableDevice):
-    async def async_read_loop(self):
-        for event in self._events:
-            yield event
-        raise OSError(19, "No such device")
+def pointer(events):
+    return [event for event in events if isinstance(event, PointerMoved)]
+
+
+# ------------------------------------------------------------------- binds
+
+@pytest.mark.parametrize("key, expected", [
+    (e.KEY_LEFT, {BindKind.NAV}),
+    (e.KEY_ENTER, {BindKind.NAV, BindKind.LAUNCH}),
+    (e.KEY_SPACE, {BindKind.NAV, BindKind.PANEL}),
+    (e.KEY_K, {BindKind.NAV, BindKind.CHEATSHEET}),
+])
+def test_a_bind_press_is_reported_with_its_kinds(key, expected):
+    source, events, _ = make_source()
+    press(source, KB, e.KEY_LEFTMETA, key)
+    assert kinds(events) == [expected]
+
+
+def test_a_key_without_its_modifiers_is_not_a_bind():
+    source, events, _ = make_source()
+    press(source, KB, e.KEY_K)
+    press(source, KB, e.KEY_LEFTSHIFT, e.KEY_LEFTMETA, e.KEY_K)
+    assert kinds(events) == []
+
+
+def test_auto_repeat_and_release_are_not_further_presses():
+    source, events, _ = make_source()
+    press(source, KB, e.KEY_LEFTMETA, e.KEY_K)
+    press(source, KB, e.KEY_K, value=2)
+    press(source, KB, e.KEY_K, value=0)
+    assert len(kinds(events)) == 1
 
 
 def test_super_held_on_an_unplugged_keyboard_is_released():
-    source, calls = make_source_with_matcher()
-    source._device_labels.update({"/dev/input/event3": "A", "/dev/input/event4": "B"})
-    asyncio.run(source._read_device("/dev/input/event3", _Unplugged(
-        [FakeEvent(e.EV_KEY, e.KEY_LEFTMETA, 1)])))
-    _press(source, "/dev/input/event4", e.KEY_K)
-    assert calls["cheatsheet"] == []
+    source, events, _ = make_source()
+    press(source, KB, e.KEY_LEFTMETA)
+    source.forget(KB)
+    source.attach("/dev/input/event4", DeviceInfo("B", True))
+    press(source, "/dev/input/event4", e.KEY_K)
+    assert kinds(events) == []
     assert source.drain_key_counts()[("B", e.KEY_K, 0)] == 1
 
 
 def test_syn_dropped_releases_the_devices_modifiers():
-    source, calls = make_source_with_matcher()
-    _press(source, "kb", e.KEY_LEFTMETA)
-    source._handle_event(FakeEvent(e.EV_SYN, e.SYN_DROPPED, 0), "kb")
-    _press(source, "kb", e.KEY_K)
-    assert calls["cheatsheet"] == []
+    source, events, _ = make_source()
+    press(source, KB, e.KEY_LEFTMETA)
+    source.feed(KB, FakeEvent(e.EV_SYN, e.SYN_DROPPED, 0))
+    press(source, KB, e.KEY_K)
+    assert kinds(events) == []
 
 
-# ---------------------------------------------------------------------------
-# Trackpad enrollment is explicit
-# ---------------------------------------------------------------------------
+# ----------------------------------------------------------------- pointer
 
-def test_abs_events_from_an_unregistered_device_are_ignored():
-    """Regression: _handle_event used to create a scroll detector for ANY
-    device that emitted an EV_ABS event, which quietly enrolled graphics
-    tablets, joysticks and lid switches as trackpads. Only devices whose
-    capabilities advertise ABS_MT_POSITION_X are enrolled now."""
-    source, calls = _scenario_source()
-    S, T, Y = mod._ABS_MT_SLOT, mod._ABS_MT_TRACKING_ID, mod._ABS_MT_POSITION_Y
-    X = mod._ABS_MT_POSITION_X
-    events = [
-        (e.EV_ABS, S, 0), (e.EV_ABS, T, 100), (e.EV_ABS, X, 10), (e.EV_ABS, Y, 100),
-        (e.EV_ABS, S, 1), (e.EV_ABS, T, 200), (e.EV_ABS, X, 30), (e.EV_ABS, Y, 100),
+def test_button_press_is_a_pointer_cause_but_release_is_not():
+    source, events, _ = make_source()
+    press(source, MOUSE, e.BTN_LEFT)
+    press(source, MOUSE, e.BTN_LEFT, value=0)
+    assert len(pointer(events)) == 1
+    assert source.drain_key_counts() == {}
+
+
+@pytest.mark.parametrize("code", [e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL,
+                                  e.REL_WHEEL_HI_RES])
+def test_relative_motion_and_wheel_are_pointer_causes(code):
+    source, events, _ = make_source()
+    source.feed(MOUSE, FakeEvent(e.EV_REL, code, 1))
+    assert len(pointer(events)) == 1
+
+
+def test_touchpad_motion_counts_once_the_finger_travels_a_millimetre():
+    source, events, _ = make_source()
+    for x in (100, 105, 111, 113, 140):   # 12 units per mm: moves at 113 and 140
+        source.feed(PAD, FakeEvent(e.EV_ABS, e.ABS_X, x))
+    assert len(pointer(events)) == 2
+
+
+def test_abs_events_from_a_device_that_is_not_a_touchpad_are_ignored():
+    """Tablets, joysticks and lid switches report EV_ABS too."""
+    source, events, _ = make_source()
+    for x in range(0, 1000, 100):
+        source.feed(MOUSE, FakeEvent(e.EV_ABS, e.ABS_X, x))
+    assert pointer(events) == []
+
+
+# ------------------------------------------------------------------ typing
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+
+def test_a_typing_pause_closes_a_burst(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(mod, "time", clock)
+    source, events, _ = make_source()
+    for _ in range(12):
+        press(source, KB, e.KEY_A)
+        clock.now += 0.1
+    clock.now += 5
+    source.check_idle()
+    bursts = [event.burst for event in events if isinstance(event, BurstClosed)]
+    assert [burst.keystroke_count for burst in bursts] == [12]
+
+
+def test_key_presses_are_counted_under_the_keyboard_label():
+    """A keyboard's "Consumer Control" sibling node counts under the
+    keyboard's own name."""
+    source, _, _ = make_source()
+    press(source, KB, e.KEY_A)
+    press(source, KB, e.KEY_A, value=2)
+    press(source, KB, e.KEY_A, value=0)
+    assert source.drain_key_counts() == {("DH747 W Corne", e.KEY_A, 0): 1}
+
+
+def test_a_modifier_press_counts_with_the_other_modifiers_held():
+    source, _, _ = make_source()
+    press(source, KB, e.KEY_LEFTCTRL, e.KEY_LEFTSHIFT, e.KEY_T)
+    assert source.drain_key_counts() == {
+        ("DH747 W Corne", e.KEY_LEFTCTRL, 0): 1,
+        ("DH747 W Corne", e.KEY_LEFTSHIFT, 2): 1,
+        ("DH747 W Corne", e.KEY_T, 3): 1}
+
+
+# --------------------------------------------------------------- audit log
+
+def test_nothing_is_logged_while_logging_is_off():
+    source, _, audit = make_source(logging=False)
+    press(source, MOUSE, e.BTN_LEFT)
+    source.feed(MOUSE, FakeEvent(e.EV_REL, e.REL_WHEEL, -1))
+    assert len(audit) == 0
+
+
+def test_the_log_names_classifications_never_keys():
+    source, _, audit = make_source(logging=True)
+    press(source, MOUSE, e.BTN_LEFT)
+    source.feed(MOUSE, FakeEvent(e.EV_REL, e.REL_WHEEL, -1))
+    press(source, KB, e.KEY_A, e.KEY_LEFTMETA, e.KEY_K)
+    assert audit.tail(4) == [
+        f"device:{MOUSE} mouse:click",
+        f"device:{MOUSE} mouse:wheel",
+        f"device:{KB} key",
+        f"device:{KB} bind:cheatsheet,nav",
     ]
-    for y in range(120, 601, 20):
-        events += [(e.EV_ABS, S, 0), (e.EV_ABS, Y, y),
-                   (e.EV_ABS, S, 1), (e.EV_ABS, Y, y)]
-
-    # NOT registered as a trackpad
-    for type_, code, value in events:
-        source._handle_event(FakeEvent(type_, code, value), "/dev/input/eventTablet")
-
-    assert calls["mouse"] == []
-    assert "/dev/input/eventTablet" not in source._trackpads
 
 
-def test_register_trackpad_is_idempotent():
-    source, _ = _scenario_source()
-    first = source.register_trackpad("/dev/input/eventTP")
-    assert source.register_trackpad("/dev/input/eventTP") is first
+# ----------------------------------------------------------- the read loop
+
+class _Device:
+    def __init__(self, events, unplug=False):
+        self._events, self._unplug, self.closed = events, unplug, False
+
+    async def async_read_loop(self):
+        for event in self._events:
+            yield event
+        if self._unplug:
+            raise OSError(19, "No such device")
+        await asyncio.Event().wait()
+
+    def close(self):
+        self.closed = True
 
 
-def test_health_starts_empty_and_counts_registered_devices():
-    source, _ = _scenario_source()
-    assert source.health() == {"readable": 0, "blocked": 0, "total": 0, "keyboards": 0}
+def _run_until(source, done):
+    async def scenario():
+        task = asyncio.create_task(source.run())
+        for _ in range(200):
+            if done():
+                break
+            await asyncio.sleep(0.01)
+        source.stop()
+        task.cancel()
+    asyncio.run(scenario())
 
 
-def test_keyboard_probe_keys_are_real_codes():
-    """A typo here would silently classify every keyboard as 'not a keyboard'
-    and make the input-access warning fire on a perfectly healthy system."""
-    for code in mod._KEYBOARD_PROBE_KEYS:
-        assert isinstance(code, int) and code > 0
-    assert e.KEY_A in mod._KEYBOARD_PROBE_KEYS
-    assert e.KEY_SPACE in mod._KEYBOARD_PROBE_KEYS
+def test_run_reads_what_the_scan_finds_and_forgets_an_unplugged_device(monkeypatch):
+    events = []
+    source = EvdevSource(events.append, AuditLog())
+    source.binds = BINDS
+    keyboard = _Device([FakeEvent(e.EV_KEY, e.KEY_LEFTMETA, 1),
+                        FakeEvent(e.EV_KEY, e.KEY_A, 1)], unplug=True)
+    monkeypatch.setattr(mod, "scan_inputs", lambda skip: InputScan(
+        3, 1, [(KB, keyboard, DeviceInfo("Corne", True))]))
+
+    _run_until(source, lambda: keyboard.closed)
+
+    assert source.drain_key_counts() == {("Corne", e.KEY_LEFTMETA, 0): 1,
+                                         ("Corne", e.KEY_A, 16): 1}
+    assert keyboard.closed
+    assert source.health() == {"readable": 0, "blocked": 1, "total": 3, "keyboards": 0}
 
 
-# ---------------------------------------------------------------------------
-# _discover must actually recognise a real trackpad
-# ---------------------------------------------------------------------------
+def test_health_and_keyboards_follow_attached_devices():
+    source, _, _ = make_source()
+    assert source.health() == {"readable": 3, "blocked": 0, "total": 0, "keyboards": 1}
+    assert source.keyboard_labels() == {"DH747 W Corne"}
+
+
+# --------------------------------------------------------------- discovery
 
 class _FakeDevice:
     """Stands in for evdev.InputDevice with a fixed capability map."""
@@ -427,21 +268,21 @@ class _FakeDevice:
 
     def capabilities(self, absinfo=True):
         if absinfo:
-            # What python-evdev really returns by default: EV_ABS as a list
-            # of (code, AbsInfo) tuples, not bare codes.
+            # What python-evdev returns by default: EV_ABS as (code, AbsInfo).
             return {t: ([(c, object()) for c in codes] if t == e.EV_ABS else codes)
                     for t, codes in self._capabilities.items()}
         return self._capabilities
+
+    def absinfo(self, code):
+        raise OSError("no absinfo in tests")
 
     def close(self):
         self.closed = True
 
 
-_MT_AXES = [e.ABS_X, e.ABS_Y, mod._ABS_MT_SLOT,
-            mod._ABS_MT_POSITION_X, mod._ABS_MT_POSITION_Y,
-            mod._ABS_MT_TRACKING_ID]
-# A real touchpad advertises its finger-count tools (BTN_TOOL_FINGER, ...);
-# a touchscreen reports BTN_TOUCH alone.
+_MT_AXES = [e.ABS_X, e.ABS_Y, e.ABS_MT_SLOT, e.ABS_MT_POSITION_X, e.ABS_MT_POSITION_Y,
+            e.ABS_MT_TRACKING_ID]
+# A touchpad advertises its finger-count tools; a touchscreen BTN_TOUCH alone.
 _TOUCHPAD_CAPS = {
     e.EV_KEY: [e.BTN_LEFT, e.BTN_TOUCH, e.BTN_TOOL_FINGER, e.BTN_TOOL_DOUBLETAP],
     e.EV_ABS: _MT_AXES,
@@ -451,72 +292,54 @@ _KEYBOARD_CAPS = {e.EV_KEY: [e.KEY_A, e.KEY_S, e.KEY_SPACE, e.KEY_LEFTMETA]}
 _MOUSE_CAPS = {e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT], e.EV_REL: [e.REL_X, e.REL_Y]}
 
 
-def _discover_with(monkeypatch, devices):
-    """Runs EvdevSource._discover against a fake /dev/input population."""
-    source, _ = make_source()
+def _scan(monkeypatch, devices, blocked=()):
     paths = sorted(devices)
-    monkeypatch.setattr(mod.glob, "glob", lambda pattern: list(paths))
+    monkeypatch.setattr(mod.glob, "glob", lambda pattern: sorted([*paths, *blocked]))
     monkeypatch.setattr(mod.evdev, "list_devices", lambda: list(paths))
     monkeypatch.setattr(mod.evdev, "InputDevice", lambda path: devices[path])
-    return source, source._discover()
+    monkeypatch.setattr(mod.os, "access", lambda path, mode: path not in blocked)
+    return mod.scan_inputs()
 
 
-def test_discover_enrolls_a_multitouch_trackpad(monkeypatch):
-    """Regression: capabilities() reports EV_ABS as (code, AbsInfo) tuples,
-    so `_ABS_MT_POSITION_X in capabilities[EV_ABS]` was ALWAYS False. No
-    device was ever registered as a trackpad in production and two-finger
-    scrolls never reached the keyboard/mouse split -- TrackpadScrollDetector
-    only ever ran in these unit tests."""
-    devices = {
+def test_scan_classifies_keyboards_touchpads_and_mice(monkeypatch):
+    """capabilities() reports EV_ABS as (code, AbsInfo) tuples unless asked
+    not to; a membership test on that never matched, so no touchpad was ever
+    enrolled."""
+    scan = _scan(monkeypatch, {
         "/dev/input/event0": _FakeDevice("Touchpad", _TOUCHPAD_CAPS),
         "/dev/input/event1": _FakeDevice("Keyboard", _KEYBOARD_CAPS),
         "/dev/input/event2": _FakeDevice("Mouse", _MOUSE_CAPS),
-    }
-    _, found = _discover_with(monkeypatch, devices)
-    by_path = {path: (trackpad_res is not None, is_keyboard)
-               for path, _dev, trackpad_res, is_keyboard, _name in found}
-
-    assert by_path["/dev/input/event0"] == (True, False)   # trackpad
-    assert by_path["/dev/input/event1"] == (False, True)   # keyboard
-    assert by_path["/dev/input/event2"] == (False, False)  # plain mouse
-
-
-def test_discovered_trackpad_then_reports_scrolls(monkeypatch):
-    """End-to-end: what _discover flags as a trackpad must actually produce
-    mouse activity when two fingers scroll on it."""
-    devices = {"/dev/input/event0": _FakeDevice("Touchpad", _TOUCHPAD_CAPS)}
-    source, found = _discover_with(monkeypatch, devices)
-    path, _dev, trackpad_res, _is_kbd, _name = found[0]
-    assert trackpad_res is not None
-    source.register_trackpad(path, trackpad_res)   # what _rescan does for a hit
-
-    calls = []
-    source._on_mouse_activity = calls.append
-    _two_finger_scroll(source, path)
-    assert calls, "a two-finger scroll on a discovered trackpad counted nothing"
+    }, blocked=("/dev/input/event9",))
+    assert [info for _, _, info in scan.devices] == [
+        DeviceInfo("Touchpad", False, (0, 0)),
+        DeviceInfo("Keyboard", True, None),
+        DeviceInfo("Mouse", False, None),
+    ]
+    assert (scan.total, scan.blocked) == (4, 1)
 
 
 @pytest.mark.parametrize("caps, props, expected", [
     # INPUT_PROP_* available: the kernel's pointer/direct flags decide.
-    (_TOUCHPAD_CAPS, [mod._INPUT_PROP_POINTER], True),
-    (_TOUCHPAD_CAPS, [mod._INPUT_PROP_DIRECT], False),
-    (_TOUCHSCREEN_CAPS, [mod._INPUT_PROP_DIRECT], False),
+    (_TOUCHPAD_CAPS, [e.INPUT_PROP_POINTER], True),
+    (_TOUCHPAD_CAPS, [e.INPUT_PROP_DIRECT], False),
+    (_TOUCHSCREEN_CAPS, [e.INPUT_PROP_DIRECT], False),
     # No INPUT_PROP_* exposed: fall back to BTN_TOOL_FINGER.
     (_TOUCHPAD_CAPS, None, True),
     (_TOUCHSCREEN_CAPS, None, False),
 ])
-def test_discover_enrolls_touchpads_but_not_touchscreens(
-        monkeypatch, caps, props, expected):
-    """Regression: a laptop touchscreen and its pen digitizer report the same
-    ABS_MT axes as a touchpad, so every screen touch used to count as mouse
-    navigation."""
-    devices = {"/dev/input/event0": _FakeDevice("Device", caps, props)}
-    _, found = _discover_with(monkeypatch, devices)
-    assert (found[0][2] is not None) is expected
+def test_scan_enrolls_touchpads_but_not_touchscreens(monkeypatch, caps, props, expected):
+    """A touchscreen reports the same multitouch axes as a touchpad."""
+    scan = _scan(monkeypatch, {"/dev/input/event0": _FakeDevice("Device", caps, props)})
+    assert (scan.devices[0][2].trackpad is not None) is expected
 
 
-def test_discover_skips_devices_with_neither_keys_nor_rel(monkeypatch):
-    devices = {"/dev/input/event0": _FakeDevice("HDMI audio", {})}
-    _, found = _discover_with(monkeypatch, devices)
-    assert found == []
-    assert devices["/dev/input/event0"].closed
+def test_scan_skips_and_closes_devices_with_neither_keys_nor_rel(monkeypatch):
+    device = _FakeDevice("HDMI audio", {})
+    assert _scan(monkeypatch, {"/dev/input/event0": device}).devices == []
+    assert device.closed
+
+
+def test_scan_skips_paths_already_being_read(monkeypatch):
+    devices = {"/dev/input/event1": _FakeDevice("Keyboard", _KEYBOARD_CAPS)}
+    _scan(monkeypatch, devices)
+    assert mod.scan_inputs(frozenset(devices)).devices == []

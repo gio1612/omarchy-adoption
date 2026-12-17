@@ -1,21 +1,8 @@
-"""Live nav-dispatcher keybind allowlist, built from `hyprctl binds -j`.
+"""Hyprland's live binds, read from `hyprctl binds -j`, and what pressing one means.
 
-Not an Omarchy-documented convention -- we parse Hyprland's own JSON bind dump
-so mouse-vs-keyboard attribution stays correct if the user rebinds things in
-their own ~/.config/hypr/bindings.lua, rather than hardcoding default binds.
-
-Omarchy wrinkle: its lua config binds EVERYTHING through the `__lua`
-dispatcher (`hyprctl binds -j` shows dispatcher="__lua", arg="<n>" -- a
-handler index that hides the real dispatcher). So for __lua binds we match on
-the human-readable `description` field instead, which Omarchy populates with
-phrases like "Focus on left window". A __lua bind whose description matches no
-pattern is simply not allowlisted -- it falls back to "unattributed" rather
-than guessing.
-
-Newer Hyprland builds no longer say `__lua`: a lua bind reports either
-"HL.Dispatcher(<name>)" (e.g. "HL.Dispatcher(focus)", with lua-API names that
-differ from the classic dispatchers) or "function: 0x..." for a lua closure.
-All three forms are treated alike -- matched on description.
+Every bind counts: a press of any of them is a keyboard cause for whatever
+Hyprland does next. Nothing is inferred from a description except the two
+binds no dispatcher can identify: the launcher menus and the cheatsheet.
 """
 
 from __future__ import annotations
@@ -24,111 +11,108 @@ import asyncio
 import contextlib
 import json
 import os
-import re
+from enum import Enum
 
 from evdev import ecodes as e
 
-NAV_DISPATCHERS = frozenset({
-    "workspace", "movetoworkspace", "movetoworkspacesilent",
-    "movefocus", "focuswindow", "focusmonitor", "focusurgentorlast",
-    "cyclenext", "changegroupactive",
-})
 
-LUA_DISPATCHER = "__lua"
+class BindKind(Enum):
+    NAV = "nav"                # every bind
+    LAUNCH = "launch"          # an exec dispatcher: starts or focuses a program
+    PANEL = "panel"            # a launcher menu
+    CHEATSHEET = "cheatsheet"  # the keybindings cheatsheet
 
 
-def _is_lua_dispatcher(dispatcher: str) -> bool:
-    return (dispatcher == LUA_DISPATCHER
-            or dispatcher.startswith("HL.Dispatcher(")
-            or dispatcher.startswith("function:"))
-
-# Description phrases used by Omarchy's own bindings.lua for nav dispatchers.
-# Kept anchored and narrow: a false "nav" here would misattribute real typing,
-# while a miss just costs us one unattributed episode.
-NAV_DESCRIPTION_PATTERNS = tuple(re.compile(p) for p in (
-    r"^Focus on (left|right|above|below) window$",   # movefocus
-    r"^Focus on (next|previous) monitor$",           # focusmonitor
-    r"^Focus on (next|previous) window$",            # cyclenext
-    r"^(Next|Previous) workspace$",                  # workspace cycling
-    r"^Former workspace$",                           # focusurgentorlast-style
-    r"^Switch to workspace \d+$",                    # workspace
-    r"^Move window( silently)? to workspace \d+$",   # movetoworkspace(silent)
-    r"^Move grouped window focus (left|right)$",     # changegroupactive
-))
-
-# Omarchy's first-party default app-launch bind descriptions (bindings.lua).
-# Seeded from a live default install -- NOT exhaustive by design (a user's
-# own custom app-launch bind in ~/.config/hypr/bindings.lua isn't tracked
-# unless its description happens to match one of these exact strings). A
-# __lua bind whose description matches neither this set nor
-# PANEL_LAUNCH_DESCRIPTIONS is simply not allowlisted -- unattributed, not
-# guessed, same posture as NAV_DESCRIPTION_PATTERNS above.
-APP_LAUNCH_DESCRIPTIONS = frozenset({
-    "Terminal", "Browser", "Browser (private)", "File manager",
-    "File manager (cwd)", "Editor", "Tmux", "Herdr", "Music", "Music TUI",
-    "Docker", "Signal", "Obsidian", "Omawrite", "Passwords", "ChatGPT",
-    "Grok", "Calendar", "Email", "New email", "YouTube", "WhatsApp",
-    "Google Messages", "Google Photos", "Google Maps", "X", "X Post",
-})
-
-# Omarchy's app-entry-point menu binds. Both included in one shared
-# "panel" bucket -- see DESIGN.md "App-launch: keybind vs. panel", decision
-# 3, for why SUPER+SPACE (a root menu, not exclusively an app launcher) is
-# still included rather than excluded or split out.
-PANEL_LAUNCH_DESCRIPTIONS = frozenset({"Omarchy menu", "Apps menu"})
-
-# Omarchy's first-party keybindings cheatsheet bind (SUPER+K, description
-# "Keybindings", `omarchy-menu-keybindings`). Matched on its exact description
-# with the same "live, not hardcoded" posture as the other allowlists: a user
-# who rebinds or re-describes SUPER+K simply drops off the cheatsheet
-# allowlist instead of being guessed.
+PANEL_DESCRIPTIONS = frozenset({"Omarchy menu", "Apps", "Apps menu"})
 CHEATSHEET_DESCRIPTIONS = frozenset({"Keybindings"})
+_EXEC_DISPATCHERS = frozenset({"exec", "execr", "exec_cmd"})
 
-# evdev key code -> Hyprland "key" name. Best-effort: Hyprland's key names
-# roughly follow X11 keysym names, which evdev codes don't directly carry. A
-# code missing from this table simply never matches the allowlist -- it falls
-# back to "unattributed" rather than guessing.
-_LETTER_NAMES = {getattr(e, f"KEY_{c}"): c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
-_DIGIT_NAMES = {getattr(e, f"KEY_{d}"): d for d in "0123456789"}
-_SPECIAL_NAMES = {
-    e.KEY_SPACE: "SPACE",
-    e.KEY_ENTER: "RETURN",
-    e.KEY_ESC: "ESCAPE",
-    e.KEY_TAB: "TAB",
-    e.KEY_BACKSPACE: "BACKSPACE",
-    e.KEY_COMMA: "COMMA",
-    e.KEY_DOT: "PERIOD",
-    e.KEY_SLASH: "SLASH",
-    e.KEY_UP: "UP",
-    e.KEY_DOWN: "DOWN",
-    e.KEY_LEFT: "LEFT",
-    e.KEY_RIGHT: "RIGHT",
-}
-EVDEV_TO_HYPR_KEYNAME: dict[int, str] = {**_LETTER_NAMES, **_DIGIT_NAMES, **_SPECIAL_NAMES}
+# Hyprland names keys by xkb keysym; evdev by KEY_* constant. Most agree once
+# upper-cased; these do not.
+_KEY_ALIASES = {"RETURN": "ENTER", "ESCAPE": "ESC", "PERIOD": "DOT", "PRINT": "SYSRQ"}
+_KEY_CODES: dict[str, int] = {}
+for _name, _code in e.ecodes.items():
+    if _name.startswith("KEY_"):
+        _KEY_CODES.setdefault(_name[4:], _code)
+for _alias, _name in _KEY_ALIASES.items():
+    _KEY_CODES[_alias] = _KEY_CODES[_name]
+
+# X keycodes, which `code:N` binds report, are evdev codes plus 8.
+_XKB_KEYCODE_OFFSET = 8
+
+_NONE: frozenset[BindKind] = frozenset()
 
 
-# `hyprctl binds -j` is a local IPC round-trip that normally answers in
-# milliseconds. Bounded anyway: this is awaited from the Hyprland event read
-# loop, so a wedged hyprctl would otherwise stall every nav event behind it.
+def _dispatcher(raw: str) -> str:
+    """`HL.Dispatcher(exec_cmd)` -> `exec_cmd`; a classic name is itself."""
+    if raw.startswith("HL.Dispatcher(") and raw.endswith(")"):
+        return raw[len("HL.Dispatcher("):-1]
+    return raw
+
+
+def _evdev_code(bind: dict) -> int | None:
+    key = str(bind.get("key") or "").upper()
+    if key:
+        return _KEY_CODES.get(key)
+    keycode = bind.get("keycode")
+    if isinstance(keycode, int) and keycode > _XKB_KEYCODE_OFFSET:
+        return keycode - _XKB_KEYCODE_OFFSET
+    return None
+
+
+def _kinds(bind: dict) -> frozenset[BindKind]:
+    description = str(bind.get("description") or "")
+    if description in PANEL_DESCRIPTIONS:
+        return frozenset({BindKind.NAV, BindKind.PANEL})
+    if description in CHEATSHEET_DESCRIPTIONS:
+        return frozenset({BindKind.NAV, BindKind.CHEATSHEET})
+    if _dispatcher(str(bind.get("dispatcher") or "")) in _EXEC_DISPATCHERS:
+        return frozenset({BindKind.NAV, BindKind.LAUNCH})
+    return frozenset({BindKind.NAV})
+
+
+class BindMatcher:
+    """Maps (Hyprland modmask, evdev key code) to the kinds of bind on it."""
+
+    def __init__(self, table: dict[tuple[int, int], frozenset[BindKind]] | None = None):
+        self._table = table or {}
+
+    @classmethod
+    def from_binds(cls, binds: list) -> BindMatcher:
+        """Builds from the decoded `hyprctl binds -j` list. Mouse binds,
+        submap binds and keys with no evdev code are left out."""
+        table: dict[tuple[int, int], frozenset[BindKind]] = {}
+        for bind in binds:
+            if not isinstance(bind, dict) or bind.get("mouse") or bind.get("submap"):
+                continue
+            code = _evdev_code(bind)
+            modmask = bind.get("modmask")
+            if code is None or not isinstance(modmask, int):
+                continue
+            table[(modmask, code)] = table.get((modmask, code), _NONE) | _kinds(bind)
+        return cls(table)
+
+    def __len__(self) -> int:
+        return len(self._table)
+
+    def classify(self, code: int, modmask: int) -> frozenset[BindKind]:
+        return self._table.get((modmask, code), _NONE)
+
+
+# A local IPC round-trip that normally answers in milliseconds. Bounded
+# anyway: a wedged hyprctl must not hold up a config reload forever.
 HYPRCTL_TIMEOUT_S = 5.0
 
 
-async def fetch_keybind_allowlists(
-        signature: str | None = None,
-        timeout_s: float = HYPRCTL_TIMEOUT_S) -> dict[str, set[tuple[int, str]]]:
+async def fetch_binds(signature: str | None = None,
+                      timeout_s: float = HYPRCTL_TIMEOUT_S) -> list:
     """Runs `hyprctl binds -j` against the Hyprland instance `signature`
-    (default: the environment's) and returns all four live allowlists
-    (nav / app-launch / panel-launch / cheatsheet), each a set of
-    (modmask, KEY) pairs. Raises OSError if hyprctl is missing or fails, or
-    asyncio.TimeoutError if it does not answer in time.
+    (default: the environment's) and returns the decoded bind list. Raises
+    OSError if hyprctl is missing or fails, TimeoutError if it hangs.
 
-    A *failure* must never be indistinguishable from "this user has no
-    binds". hyprctl reports a bad/stale instance signature by printing
-    "Couldn't connect to .../.socket.sock. (4)" -- on **stdout** -- and
-    exiting 4. Parsed leniently, that is four empty sets, which the caller
-    would install as the live allowlist, and keyboard-nav attribution would
-    silently die until the next config reload. So the exit code and the JSON
-    shape are both checked, and anything unexpected is raised."""
+    hyprctl reports a bad instance signature on stdout and exits 4; parsed
+    leniently that is "no binds", which would silently stop every keyboard
+    attribution. So the exit code and the JSON shape are both checked."""
     env = dict(os.environ)
     if signature:
         env["HYPRLAND_INSTANCE_SIGNATURE"] = signature
@@ -155,135 +139,4 @@ async def fetch_keybind_allowlists(
     if not isinstance(binds, list):
         raise OSError(
             f"hyprctl binds -j returned {type(binds).__name__}, expected a list")
-    return _allowlists_from_binds(binds)
-
-
-def _allowlists_from_binds(
-        binds: list) -> dict[str, set[tuple[int, str]]]:
-    result: dict[str, set[tuple[int, str]]] = {
-        "nav": set(), "app_launch": set(), "panel_launch": set(),
-        "cheatsheet": set()}
-
-    # Keyless __lua nav binds (Omarchy's workspace digits come through as
-    # `code:N`, which `hyprctl binds -j` reports with an empty key). Their
-    # descriptions still identify them, and their layout is fixed by Omarchy,
-    # so we synthesize the digit key instead of losing the single most common
-    # keyboard navigation there is.
-    keyless_workspace_binds: list[tuple[int, int]] = []
-    for bind in binds:
-        if not isinstance(bind, dict):
-            continue
-        dispatcher = str(bind.get("dispatcher", ""))
-        is_lua = _is_lua_dispatcher(dispatcher)
-        key = str(bind.get("key", "")).strip()
-        description = str(bind.get("description") or "").strip()
-        try:
-            modmask = int(bind.get("modmask", 0))
-        except (TypeError, ValueError):
-            modmask = 0
-        if modmask == 0:
-            continue  # an un-modified bind can't be distinguished from typing
-
-        if not key:
-            if is_lua and (match := _workspace_number(description)):
-                keyless_workspace_binds.append((modmask, match))
-            continue
-
-        combo = (modmask, key.upper())
-        if dispatcher in NAV_DISPATCHERS or (is_lua and _is_nav_description(description)):
-            result["nav"].add(combo)
-        elif is_lua and description in APP_LAUNCH_DESCRIPTIONS:
-            result["app_launch"].add(combo)
-        elif is_lua and description in PANEL_LAUNCH_DESCRIPTIONS:
-            result["panel_launch"].add(combo)
-        elif is_lua and description in CHEATSHEET_DESCRIPTIONS:
-            result["cheatsheet"].add(combo)
-        # first match wins, checked nav -> app_launch -> panel_launch ->
-        # cheatsheet; defensive only -- the four sources are disjoint by
-        # construction.
-
-    for modmask, workspace in keyless_workspace_binds:
-        result["nav"].add((modmask, str(workspace % 10)))  # workspace 10 -> "0"
-    return result
-
-
-_WORKSPACE_NUMBER_RE = re.compile(
-    r"^(?:Switch to|Move window(?: silently)? to) workspace (\d+)$")
-
-
-def _workspace_number(description) -> int | None:
-    text = str(description or "").strip()
-    match = _WORKSPACE_NUMBER_RE.match(text)
-    if not match:
-        return None
-    workspace = int(match.group(1))
-    return workspace if 1 <= workspace <= 10 else None
-
-
-def _is_nav_description(description) -> bool:
-    text = str(description or "").strip()
-    if not text:
-        return False
-    return any(pattern.match(text) for pattern in NAV_DESCRIPTION_PATTERNS)
-
-
-class NavComboMatcher:
-    """Checks a keydown, with Hyprland's modmask of the modifiers held,
-    against the four live allowlists. A combo with no modifier never
-    matches: it cannot be told apart from typing."""
-
-    def __init__(self) -> None:
-        self._allowlist: set[tuple[int, str]] = set()
-        self._app_launch_allowlist: set[tuple[int, str]] = set()
-        self._panel_launch_allowlist: set[tuple[int, str]] = set()
-        self._cheatsheet_allowlist: set[tuple[int, str]] = set()
-
-    @property
-    def bind_counts(self) -> dict[str, int]:
-        """Sizes of the four live allowlists. Exposed so the daemon can log
-        what it actually loaded, and refuse to replace a populated allowlist
-        with an empty one -- an empty allowlist matches nothing, so it is
-        indistinguishable at runtime from a keyboard nobody navigates with."""
-        return {
-            "nav": len(self._allowlist),
-            "app_launch": len(self._app_launch_allowlist),
-            "panel_launch": len(self._panel_launch_allowlist),
-            "cheatsheet": len(self._cheatsheet_allowlist),
-        }
-
-    @property
-    def bind_count(self) -> int:
-        return sum(self.bind_counts.values())
-
-    def update_allowlist(self, allowlist: set[tuple[int, str]]) -> None:
-        self._allowlist = {(mask, key.upper()) for mask, key in allowlist}
-
-    def update_app_launch_allowlist(self, allowlist: set[tuple[int, str]]) -> None:
-        self._app_launch_allowlist = {(mask, key.upper()) for mask, key in allowlist}
-
-    def update_panel_launch_allowlist(self, allowlist: set[tuple[int, str]]) -> None:
-        self._panel_launch_allowlist = {(mask, key.upper()) for mask, key in allowlist}
-
-    def update_cheatsheet_allowlist(self, allowlist: set[tuple[int, str]]) -> None:
-        self._cheatsheet_allowlist = {(mask, key.upper()) for mask, key in allowlist}
-
-    def matches(self, code: int, modmask: int) -> bool:
-        return self._matches_against(self._allowlist, code, modmask)
-
-    def matches_app_launch(self, code: int, modmask: int) -> bool:
-        return self._matches_against(self._app_launch_allowlist, code, modmask)
-
-    def matches_panel_launch(self, code: int, modmask: int) -> bool:
-        return self._matches_against(self._panel_launch_allowlist, code, modmask)
-
-    def matches_cheatsheet(self, code: int, modmask: int) -> bool:
-        return self._matches_against(self._cheatsheet_allowlist, code, modmask)
-
-    @staticmethod
-    def _matches_against(allowlist: set[tuple[int, str]], code: int, modmask: int) -> bool:
-        if modmask == 0:
-            return False
-        name = EVDEV_TO_HYPR_KEYNAME.get(code)
-        if name is None:
-            return False
-        return (modmask, name) in allowlist
+    return binds

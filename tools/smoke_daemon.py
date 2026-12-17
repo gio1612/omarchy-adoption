@@ -30,6 +30,14 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "backend"))
 failures: list[str] = []
 
 
+class _KeyDown:
+    """An evdev key press as the reader sees one: EV_KEY, value 1."""
+    type, value = 1, 1
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+
 def check(condition: bool, description: str) -> None:
     if condition:
         print(f"  ok   {description}")
@@ -142,8 +150,10 @@ async def main() -> int:
 
         print("shutdown:")
         # Presses not yet flushed must still reach the database.
-        counter = tracker.evdev_source._key_counter
-        counter.on_press("Smoke Laptop", 30, 0)
+        from evdev_reader import DeviceInfo
+        source = tracker.evdev_source
+        source.attach("/dev/input/smoke", DeviceInfo("Smoke Laptop", True))
+        source.feed("/dev/input/smoke", _KeyDown(30))
 
         # SIGTERM with a client still connected: what systemd does on
         # `systemctl --user restart`.

@@ -2,7 +2,8 @@
 
 The fixtures are real captures with titles stripped (see their headers). The
 expected counts are what the pipeline must produce for that session, so a
-change to the nav model shows up here as a changed number.
+change to the nav model shows up here as a changed number. The old model's
+numbers for the same captures are in docs/redesign-log.md.
 """
 
 from __future__ import annotations
@@ -10,8 +11,10 @@ from __future__ import annotations
 import os
 from collections import Counter
 
-from hypr_ipc import NAV_EVENT_PREFIXES
-from nav_attrib import EpisodeCoalescer, NavAttributor
+from events import BindPressed, PointerMoved
+from hypr_ipc import FocusTracker
+from keybinds import BindKind
+from nav_attrib import NavAttribution
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 
@@ -28,24 +31,25 @@ def load(name: str) -> list[tuple[float, str, str]]:
 
 
 def replay(rows) -> Counter:
-    coalescer, attributor = EpisodeCoalescer(), NavAttributor()
+    tracker, nav = FocusTracker(), NavAttribution()
     counts: Counter = Counter()
     for at, kind, detail in rows:
         if kind == "hypr":
-            if detail.startswith(NAV_EVENT_PREFIXES):
-                episode = coalescer.add_event(at)
-                if episode is not None:
-                    counts[attributor.attribute(episode) or "unattributed"] += 1
-        elif kind == "bind" and detail == "nav":
-            attributor.note_keyboard_nav_combo(at)
-        elif kind in ("click", "wheel"):
-            attributor.note_mouse_activity(at)
+            event = tracker.feed(detail, at)
+        elif kind == "bind":
+            event = BindPressed(at, frozenset({BindKind.NAV}))
+        else:
+            event = PointerMoved(at)
+        if event is not None:
+            nav.observe(event)
+        counts.update(nav.drain(at))
+    counts.update(nav.drain(rows[-1][0] + 1))
     return counts
 
 
 def test_timeline_with_inputs():
-    assert replay(load("nav_timeline.log")) == {"keyboard": 4, "unattributed": 12}
+    assert replay(load("nav_timeline.log")) == {"nav_keyboard": 6, "nav_mouse": 4}
 
 
 def test_socket2_stream_without_inputs():
-    assert replay(load("socket2_live.log")) == {"unattributed": 46}
+    assert replay(load("socket2_live.log")) == {"nav_unattributed": 14}

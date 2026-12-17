@@ -1,18 +1,16 @@
-"""Daemon socket-protocol and lifecycle tests.
-
-Covers the two failures that made the service unusable in practice:
-a request landing after storage closed took the whole daemon down, and
-pushed stats always carried "today" no matter what window a client asked
-for. Both are regression-tested here.
-"""
+"""The daemon through its public seams: requests in, events in, pushes out."""
 
 import asyncio
-import contextlib
 import json
 
 import daemon as mod
 import pytest
+from evdev_reader import DeviceInfo
+from events import BindPressed, ConfigReloaded, FocusChanged, PointerMoved, WindowOpened
+from keybinds import BindKind
 from protocol import parse_line
+
+NAV = frozenset({BindKind.NAV})
 
 
 @pytest.fixture
@@ -24,85 +22,77 @@ def tracker(tmp_path, monkeypatch):
 
 
 class FakeWriter:
-    """Minimal asyncio.StreamWriter stand-in that records written lines."""
+    """Records what the daemon pushes to one client."""
 
     def __init__(self):
         self.lines = []
-        self.closed = False
 
     def write(self, payload):
-        for chunk in payload.decode("utf-8").splitlines():
-            if chunk:
-                self.lines.append(json.loads(chunk))
+        self.lines += [json.loads(chunk) for chunk in payload.decode().splitlines() if chunk]
 
     async def drain(self):
         return None
 
     def close(self):
-        self.closed = True
+        pass
 
-    def messages(self, kind):
-        return [m for m in self.lines if m.get("type") == kind]
+    def pushed(self):
+        return [m["state"] for m in self.lines if m.get("type") == "event"]
 
 
-async def _request(tracker, writer, command, **fields):
-    client = tracker.clients.get(writer)
-    if client is None:
-        client = mod._Client(writer)
-        tracker.clients[writer] = client
-    message = {"v": 1, "id": len(writer.lines) + 1, "command": command}
-    message.update(fields)
-    await tracker._process_message(message, client)
-    return writer.lines[-1]
+def connect(tracker) -> mod.Client:
+    client = mod.Client(FakeWriter())
+    tracker.clients[client.writer] = client
+    return client
+
+
+def request(tracker, command, client=None, **params):
+    client = client or mod.Client(FakeWriter())
+    message = {"v": 1, "id": 1, "command": command, **params}
+    return asyncio.run(tracker.handle_request(message, client))
+
+
+def result(tracker, command, **params):
+    reply = request(tracker, command, **params)
+    assert reply["ok"], reply
+    return reply["result"]
 
 
 # --------------------------------------------------------------- protocol
 
 def test_hello_reports_version_and_protocol(tracker):
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "hello"))
-    assert reply["ok"] is True
-    assert reply["result"]["daemon_version"] == mod.DAEMON_VERSION
-    assert reply["result"]["protocol"] == 1
+    assert result(tracker, "hello") == {"protocol": mod.PROTOCOL_VERSION,
+                                        "daemon_version": mod.DAEMON_VERSION}
 
 
 def test_unknown_command_is_an_error_not_a_crash(tracker):
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "nope"))
-    assert reply["ok"] is False
-    assert reply["error"]["code"] == "unknown_command"
+    assert request(tracker, "nope")["error"]["code"] == "unknown_command"
 
 
 def test_stats_accepts_every_window_and_rejects_others(tracker):
-    writer = FakeWriter()
-
-    async def scenario():
-        for window in ("today", "week", "month", "all"):
-            reply = await _request(tracker, writer, "stats", window=window)
-            assert reply["result"]["window"] == window
-        reply = await _request(tracker, writer, "stats", window="banana")
-        assert reply["error"]["code"] == "invalid_value"
-
-    asyncio.run(scenario())
+    for window in ("today", "week", "month", "all"):
+        assert result(tracker, "stats", window=window)["window"] == window
+    assert request(tracker, "stats", window="banana")["error"]["code"] == "invalid_value"
 
 
-def test_malformed_line_is_ignored(tracker):
+def test_malformed_line_is_ignored():
     assert parse_line("not json") is None
     assert parse_line("") is None
     assert parse_line("[1,2,3]") is None
 
 
-def test_set_mouse_weight_rejects_non_numeric_without_dying(tracker):
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "set_mouse_weight", value="abc"))
-    assert reply["ok"] is False
-    assert reply["error"]["code"] == "invalid_value"
+@pytest.mark.parametrize("value", ["abc", 99])
+def test_set_mouse_weight_rejects_bad_values(tracker, value):
+    assert request(tracker, "set_mouse_weight", value=value)["error"]["code"] == "invalid_value"
 
 
-def test_set_mouse_weight_rejects_out_of_range(tracker):
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "set_mouse_weight", value=99))
-    assert reply["error"]["code"] == "invalid_value"
+def test_a_handler_bug_costs_one_request(tracker, monkeypatch):
+    def boom(window):
+        raise ValueError("bug")
+    monkeypatch.setattr(tracker.storage, "get_stats", boom)
+    reply = request(tracker, "stats")
+    assert reply["error"]["code"] == "internal_error"
+    assert result(tracker, "hello")["protocol"] == mod.PROTOCOL_VERSION
 
 
 # ------------------------------------------------------------- key heatmap
@@ -112,277 +102,193 @@ def test_key_heatmap_names_keys_and_carries_the_modifier_table(tracker):
                                       ("DH747 W Corne", 30, 0): 2,
                                       ("Laptop", 30, 1): 1})
     tracker.storage.flush()
-    writer = FakeWriter()
 
-    reply = asyncio.run(_request(tracker, writer, "key_heatmap", window="week"))
-    result = reply["result"]
-    assert reply["ok"] is True
-    assert result["window"] == "week"
-    assert result["mod_bits"] == {"shift": 1, "ctrl": 2, "alt": 4, "altgr": 8, "super": 16}
-    assert result["keys"] == [
+    heatmap = result(tracker, "key_heatmap", window="week")
+    assert heatmap["window"] == "week"
+    assert heatmap["mod_bits"] == {"shift": 1, "ctrl": 2, "alt": 4, "altgr": 8, "super": 16}
+    assert heatmap["keys"] == [
         {"code": 16, "mods": 8, "count": 4, "name": "KEY_Q"},
         {"code": 30, "mods": 0, "count": 2, "name": "KEY_A"},
         {"code": 30, "mods": 1, "count": 1, "name": "KEY_A"},
     ]
-    assert result["total"] == 7
+    assert heatmap["total"] == 7
 
-    reply = asyncio.run(_request(tracker, writer, "key_heatmap", device="Laptop"))
-    assert reply["result"]["window"] == "all"
-    assert reply["result"]["device"] == "Laptop"
-    assert reply["result"]["total"] == 1
-    assert len(reply["result"]["devices"]) == 2
+    heatmap = result(tracker, "key_heatmap", device="Laptop")
+    assert (heatmap["window"], heatmap["device"], heatmap["total"]) == ("all", "Laptop", 1)
+    assert len(heatmap["devices"]) == 2
 
 
 def test_key_heatmap_lists_plugged_in_keyboards_not_yet_typed_on(tracker):
     tracker.storage.queue_key_counts({("Keychron K3 Pro Keyboard", 30, 0): 3})
     tracker.storage.flush()
-    source = tracker.evdev_source
-    source._keyboards.update({"/dev/input/event5", "/dev/input/event9"})
-    source._device_labels.update({"/dev/input/event5": "Keychron K3 Pro Keyboard",
-                                  "/dev/input/event9": "DH747 W Corne"})
-    writer = FakeWriter()
+    tracker.evdev_source.attach("/dev/input/event5", DeviceInfo("Keychron K3 Pro Keyboard", True))
+    tracker.evdev_source.attach("/dev/input/event9", DeviceInfo("DH747 W Corne", True))
+    tracker.evdev_source.attach("/dev/input/event2", DeviceInfo("Power Button", False))
 
-    reply = asyncio.run(_request(tracker, writer, "key_heatmap"))
-
-    assert reply["result"]["devices"] == [
+    assert result(tracker, "key_heatmap")["devices"] == [
         {"name": "Keychron K3 Pro Keyboard", "count": 3},
         {"name": "DH747 W Corne", "count": 0},
     ]
-    assert reply["result"]["total"] == 3
 
 
 def test_key_heatmap_does_not_change_the_pushed_stats_window(tracker):
-    writer = FakeWriter()
+    client = connect(tracker)
 
     async def scenario():
-        await _request(tracker, writer, "stats", window="week")
-        await _request(tracker, writer, "key_heatmap", window="all")
-        await tracker._push_stats_update()
-
+        await tracker.handle_request({"id": 1, "command": "stats", "window": "week"}, client)
+        await tracker.handle_request({"id": 2, "command": "key_heatmap"}, client)
+        await tracker.push_stats()
     asyncio.run(scenario())
-    assert writer.messages("event")[-1]["state"]["window"] == "week"
+    assert client.writer.pushed()[-1]["window"] == "week"
 
 
-def test_key_heatmap_rejects_a_non_string_device(tracker):
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "key_heatmap", device=7))
-    assert reply["ok"] is False
-    assert reply["error"]["code"] == "invalid_value"
-
-
-# ----------------------------------------------------- audit log windowing
+# ----------------------------------------------------------------- audit log
 
 def test_get_log_returns_only_the_newest_slice(tracker):
-    tracker._log_enabled = True
+    tracker.audit.set_enabled(True)
     for i in range(400):
-        tracker._on_audit_log(f"line-{i}")
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "get_log"))
-    result = reply["result"]
-    assert result["total"] == 400
-    assert len(result["lines"]) == 120
-    assert result["lines"][-1] == "line-399"
-
-
-def test_get_log_limit_is_bounded(tracker):
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "get_log", limit=10_000))
-    assert reply["error"]["code"] == "invalid_value"
-
-
-def test_audit_ring_stays_bounded(tracker):
-    for i in range(mod.AUDIT_LOG_LIMIT * 3):
-        tracker._on_audit_log(f"line-{i}")
-    assert len(tracker._log_ring) == mod.AUDIT_LOG_LIMIT
+        tracker.audit.add(f"line-{i}")
+    log = result(tracker, "get_log")
+    assert (log["total"], len(log["lines"]), log["lines"][-1]) == (400, 120, "line-399")
+    assert request(tracker, "get_log", limit=10_000)["error"]["code"] == "invalid_value"
 
 
 def test_a_string_false_does_not_turn_logging_on(tracker):
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "set_logging", enabled="false"))
-    assert reply["error"]["code"] == "invalid_value"
-    reply = asyncio.run(_request(tracker, writer, "get_log"))
-    assert reply["result"]["logging_enabled"] is False
+    assert request(tracker, "set_logging", enabled="false")["error"]["code"] == "invalid_value"
+    assert result(tracker, "get_log")["logging_enabled"] is False
 
 
-def test_disabling_logging_clears_the_ring(tracker):
-    tracker._on_audit_log("something")
-    writer = FakeWriter()
-    asyncio.run(_request(tracker, writer, "set_logging", enabled=False))
-    assert tracker._log_ring == []
+def test_logging_toggle_reaches_the_input_reader_and_persists(tracker, tmp_path):
+    result(tracker, "set_logging", enabled=True)
+    tracker.evdev_source.attach("/dev/input/event3", DeviceInfo("Mouse", False))
+    assert result(tracker, "get_log")["lines"] == ["device:/dev/input/event3 name='Mouse'"]
+    assert mod.Daemon(db_path=str(tmp_path / "tracker.db")).audit.enabled is True
+
+    result(tracker, "set_logging", enabled=False)
+    assert result(tracker, "get_log") == {"logging_enabled": False, "total": 0, "lines": []}
 
 
-# ------------------------------------------------------- pushed stats window
+# ------------------------------------------------------------- pushed stats
 
 def test_push_uses_each_clients_own_window(tracker):
-    """Regression: every push carried 'today', so a panel showing 'This week'
-    was silently overwritten with today's numbers seconds after opening."""
-    today_writer, week_writer = FakeWriter(), FakeWriter()
+    today, week = connect(tracker), connect(tracker)
 
     async def scenario():
-        await _request(tracker, today_writer, "stats", window="today")
-        await _request(tracker, week_writer, "stats", window="week")
-        await tracker._push_stats_update()
-
+        await tracker.handle_request({"id": 1, "command": "stats", "window": "today"}, today)
+        await tracker.handle_request({"id": 1, "command": "stats", "window": "week"}, week)
+        await tracker.push_stats()
     asyncio.run(scenario())
 
-    pushed_today = today_writer.messages("event")
-    pushed_week = week_writer.messages("event")
-    assert pushed_today and pushed_today[-1]["state"]["window"] == "today"
-    assert pushed_week and pushed_week[-1]["state"]["window"] == "week"
+    assert today.writer.pushed()[-1]["window"] == "today"
+    assert week.writer.pushed()[-1]["window"] == "week"
+    assert "input_health" in week.writer.pushed()[-1]
 
 
 def test_push_with_no_clients_is_a_noop(tracker):
-    asyncio.run(tracker._push_stats_update())  # must not raise
+    asyncio.run(tracker.push_stats())
 
 
-# -------------------------------------------------- shutdown-race regression
+def test_stats_reports_input_health(tracker):
+    health = result(tracker, "stats")["input_health"]
+    assert health == {"readable": 0, "blocked": 0, "total": 0, "keyboards": 0}
+
+
+# ------------------------------------------------------------------- events
+
+def test_a_bind_caused_focus_change_is_stored_as_keyboard_navigation(tracker):
+    client = connect(tracker)
+    tracker.handle_event(BindPressed(10.0, NAV))
+    tracker.handle_event(FocusChanged(10.01))
+    tracker.handle_event(PointerMoved(20.0))
+    tracker.handle_event(FocusChanged(20.1))
+    tracker.handle_event(FocusChanged(30.0))   # no cause: not counted yet
+    asyncio.run(tracker.flush())
+
+    stats = client.writer.pushed()[-1]
+    assert (stats["nav_keyboard"], stats["nav_mouse"]) == (1, 1)
+
+
+def test_a_launch_bind_that_opens_a_window_is_a_keybind_launch(tracker):
+    tracker.handle_event(BindPressed(5.0, frozenset({BindKind.NAV, BindKind.LAUNCH})))
+    tracker.handle_event(WindowOpened(5.5))
+    tracker.handle_event(FocusChanged(5.5))
+    asyncio.run(tracker.flush())
+    stats = result(tracker, "stats")
+    assert (stats["app_launch_keybind"], stats["app_launch_panel"], stats["nav_keyboard"]) \
+        == (1, 0, 0)
+
+
+def test_the_cheatsheet_bind_is_counted(tracker):
+    tracker.handle_event(BindPressed(1.0, frozenset({BindKind.NAV, BindKind.CHEATSHEET})))
+    asyncio.run(tracker.flush())
+    assert result(tracker, "stats")["cheatsheet_count"] == 1
+
+
+# -------------------------------------------------------------------- binds
+
+_GOOD = [{"modmask": 64, "key": "left", "keycode": 0, "dispatcher": "movefocus",
+          "description": "", "mouse": False, "submap": ""}]
+
+
+def _answers(monkeypatch, *answers):
+    """hyprctl's successive answers: a bind list, or an exception to raise."""
+    pending = list(answers)
+
+    async def fetch(signature=None, timeout_s=5.0):
+        answer = pending.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(mod, "fetch_binds", fetch)
+    monkeypatch.setattr(mod, "BIND_RETRY_DELAYS_S", (0.0,) * (len(answers) - 1))
+    return pending
+
+
+def test_load_binds_installs_what_hyprland_reports(tracker, monkeypatch):
+    _answers(monkeypatch, _GOOD)
+    asyncio.run(tracker.load_binds())
+    assert len(tracker.evdev_source.binds) == 1
+
+
+@pytest.mark.parametrize("bad", [[], OSError("hyprctl binds -j exited 4")])
+def test_an_unusable_answer_never_replaces_loaded_binds(tracker, monkeypatch, bad):
+    """`hyprctl reload` can be answered mid-reload with zero binds."""
+    _answers(monkeypatch, _GOOD)
+    asyncio.run(tracker.load_binds())
+    _answers(monkeypatch, bad, bad)
+    asyncio.run(tracker.load_binds())
+    assert len(tracker.evdev_source.binds) == 1
+
+
+def test_an_empty_answer_at_login_is_retried(tracker, monkeypatch):
+    """The daemon reaches socket2 before Hyprland has parsed its binds."""
+    pending = _answers(monkeypatch, [], OSError("not yet"), _GOOD)
+    asyncio.run(tracker.load_binds())
+    assert len(tracker.evdev_source.binds) == 1
+    assert pending == []
+
+
+def test_a_config_reload_loads_binds_in_the_background(tracker, monkeypatch):
+    _answers(monkeypatch, _GOOD)
+
+    async def scenario():
+        tracker.handle_event(ConfigReloaded())
+        for _ in range(5):
+            await asyncio.sleep(0)
+    asyncio.run(scenario())
+    assert len(tracker.evdev_source.binds) == 1
+
+
+# ------------------------------------------------------------------ shutdown
 
 def test_request_after_storage_close_returns_an_error(tracker):
-    """Regression for `sqlite3.ProgrammingError: Cannot operate on a closed
-    database`, which escaped the client handler and crash-looped the
-    service on every shutdown that raced an in-flight request."""
+    """A request racing shutdown gets an answer, not a crash-loop."""
     tracker.storage.close()
-    writer = FakeWriter()
     for command in ("stats", "records", "history", "key_heatmap"):
-        reply = asyncio.run(_request(tracker, writer, command))
-        assert reply["ok"] is False
-        assert reply["error"]["code"] == "shutting_down"
+        assert request(tracker, command)["error"]["code"] == "shutting_down"
 
 
 def test_storage_close_is_idempotent(tracker):
     tracker.storage.close()
     tracker.storage.close()
     assert tracker.storage.closed is True
-
-
-# ------------------------------------------------------------- input access
-
-def test_stats_reports_input_health(tracker):
-    """Without the `input` group most /dev/input/event* nodes are EACCES and
-    the daemon measures nothing while looking perfectly healthy. The counts
-    ride along with every stats reply so the widget can say so."""
-    writer = FakeWriter()
-    reply = asyncio.run(_request(tracker, writer, "stats"))
-    health = reply["result"]["input_health"]
-    assert set(health) == {"readable", "blocked", "total", "keyboards"}
-    assert all(isinstance(v, int) for v in health.values())
-
-
-def test_pushed_stats_carry_input_health(tracker):
-    writer = FakeWriter()
-
-    async def scenario():
-        await _request(tracker, writer, "stats", window="today")
-        await tracker._push_stats_update()
-
-    asyncio.run(scenario())
-    pushed = writer.messages("event")[-1]
-    assert "input_health" in pushed["state"]
-
-
-# ---------------------------------------------------------------------------
-# An empty keybind allowlist must never overwrite a good one
-# ---------------------------------------------------------------------------
-
-def _fake_fetch(monkeypatch, result=None, exc=None):
-    """Replaces the hyprctl round-trip; counts how often it was called."""
-    calls = []
-
-    async def fetch(*args, **kwargs):
-        calls.append(True)
-        if exc is not None:
-            raise exc
-        return result
-    monkeypatch.setattr(mod, "fetch_keybind_allowlists", fetch)
-    return calls
-
-
-def _cancel_retry(tracker):
-    """Stops any scheduled background retry so a test does not leak it.
-    Tolerates there being none, so an assertion below reports the real
-    invariant instead of an AttributeError from cleanup."""
-    tracker._stopping = True
-    task = tracker._allowlist_retry_task
-    if task is not None:
-        task.cancel()
-
-
-_GOOD = {"nav": {(64, "LEFT")}, "app_launch": {(64, "RETURN")},
-         "panel_launch": {(64, "SPACE")}, "cheatsheet": {(64, "K")}}
-_EMPTY = {"nav": set(), "app_launch": set(),
-          "panel_launch": set(), "cheatsheet": set()}
-
-
-def test_refresh_installs_a_good_allowlist(tracker, monkeypatch):
-    _fake_fetch(monkeypatch, result=_GOOD)
-    asyncio.run(tracker._refresh_allowlist())
-    assert tracker.nav_matcher.bind_counts == {
-        "nav": 1, "app_launch": 1, "panel_launch": 1, "cheatsheet": 1}
-
-
-def test_empty_fetch_does_not_wipe_a_populated_allowlist(tracker, monkeypatch):
-    """Regression: `hyprctl reload` (Omarchy's theme switcher issues one) can
-    be answered mid-reload with zero binds. Installing that emptied every
-    allowlist, so keyboard-nav attribution silently reported ~0% keyboard for
-    the rest of the session."""
-    _fake_fetch(monkeypatch, result=_GOOD)
-    asyncio.run(tracker._refresh_allowlist())
-
-    async def scenario():
-        _fake_fetch(monkeypatch, result=_EMPTY)
-        await tracker._refresh_allowlist()
-        _cancel_retry(tracker)
-    asyncio.run(scenario())
-
-    assert tracker.nav_matcher.bind_count == 4
-    assert tracker.nav_matcher.bind_counts["cheatsheet"] == 1
-
-
-def test_failed_fetch_does_not_wipe_a_populated_allowlist(tracker, monkeypatch):
-    _fake_fetch(monkeypatch, result=_GOOD)
-    asyncio.run(tracker._refresh_allowlist())
-
-    async def scenario():
-        _fake_fetch(monkeypatch, exc=OSError("hyprctl binds -j exited 4"))
-        await tracker._refresh_allowlist()
-        _cancel_retry(tracker)
-    asyncio.run(scenario())
-
-    assert tracker.nav_matcher.bind_count == 4
-
-
-def test_empty_fetch_at_startup_is_retried(tracker, monkeypatch):
-    """The login race: the daemon reaches socket2 before Hyprland has parsed
-    bindings.lua, so the first answer is legitimately empty. It must retry
-    rather than run the whole session with nothing to match against."""
-    monkeypatch.setattr(mod, "ALLOWLIST_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
-    answers = [_EMPTY, _EMPTY, _GOOD]
-
-    async def fetch(*args, **kwargs):
-        return answers.pop(0)
-    monkeypatch.setattr(mod, "fetch_keybind_allowlists", fetch)
-
-    async def scenario():
-        await tracker._refresh_allowlist()
-        assert tracker.nav_matcher.bind_count == 0   # nothing usable yet
-        await tracker._allowlist_retry_task           # let the backoff run
-    asyncio.run(scenario())
-
-    assert tracker.nav_matcher.bind_count == 4
-    assert answers == []
-
-
-def test_retry_is_not_scheduled_twice_concurrently(tracker, monkeypatch):
-    monkeypatch.setattr(mod, "ALLOWLIST_RETRY_DELAYS_S", (0.05,))
-    _fake_fetch(monkeypatch, result=_EMPTY)
-
-    async def scenario():
-        await tracker._refresh_allowlist()
-        first = tracker._allowlist_retry_task
-        await tracker._refresh_allowlist()
-        assert tracker._allowlist_retry_task is first
-        tracker._stopping = True
-        first.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await first
-    asyncio.run(scenario())
