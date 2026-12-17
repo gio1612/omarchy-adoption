@@ -46,14 +46,27 @@ Back end (`backend/*.py`):
 
 | File | Role |
 |---|---|
-| `daemon.py` | lifecycle + socket protocol dispatch table (`_COMMANDS`) |
-| `storage.py` | SQLite aggregates, retention sweep, `StorageClosed` |
-| `evdev_reader.py` | device discovery, event classification, input-access health |
-| `key_counts.py` | `KeyCounter` (presses per device, code, modifiers), the `MOD_BITS` table, key names |
-| `hypr_ipc.py` | Hyprland socket2 event client with reconnect |
-| `keybinds.py` | live allowlists parsed from `hyprctl binds -j` |
-| `nav_attrib.py`, `app_launch_attrib.py`, `wpm.py` | attribution heuristics |
-| `protocol.py` | newline-delimited JSON request/response/event helpers |
+| `daemon.py` | lifecycle; `handle_event` (dispatch on event type) and `handle_request` (`_COMMANDS`); owns the pending `Batch` |
+| `protocol.py` | framing, and `parse_request`: every parameter validated in one table |
+| `events.py` | the event records the readers send to the daemon (`BindPressed`, `PointerMoved`, `FocusChanged`, ...) |
+| `evdev_reader.py` | `scan_inputs` (discovery, shared with `--self-test`) and `EvdevSource`: raw evdev events in, event records out to one sink |
+| `modifiers.py` | `ModifierState`: held modifiers per device, released on unplug and `SYN_DROPPED` |
+| `keybinds.py` | `BindMatcher`: every bind from `hyprctl binds -j`, classified by `BindKind` |
+| `hyprctl.py` | read-only `hyprctl binds -j` / `devices -j` queries |
+| `hypr_ipc.py` | socket2 client with reconnect; `FocusTracker` turns its lines into real focus changes |
+| `nav_attrib.py` | `NavAttribution`: navigation episodes and app launches, attributed to their cause |
+| `wpm.py` | typing bursts |
+| `key_counts.py` | `KeyCounter` (presses per device, code, modifiers), key names |
+| `metrics.py` | `METRICS` registry and the formulas: `typing_wpm`, `split_pct`, `burst_counts` |
+| `storage.py` | `daily_counts` + `key_counts`, migrations (`PRAGMA user_version`), stats/history/records reads |
+| `audit_log.py` | the Debug Audit ring, in memory only |
+
+The socket protocol is specified in [`docs/protocol.md`](docs/protocol.md); the
+panel is written against it. Change the doc and `PROTOCOL_VERSION` together.
+
+A new daily metric touches: `metrics.METRICS`, the place that counts it (a
+handler in `daemon.py` or an outcome of `NavAttribution`), the read that shows it
+(`Storage.stats` / `history`), and `docs/protocol.md`.
 
 Tools (`tools/`):
 
@@ -79,6 +92,12 @@ bash scripts/deploy.sh --no-shell # skip the shell reload
 bash scripts/deploy.sh --dry-run  # preview, change nothing
 ```
 
+`deploy.sh` mirrors #2 (stale QML, JS and Python removed) and runs
+`scripts/setup.sh --update` for #3: the same idempotent install step a user's
+`setup.sh` runs (mirror `backend/*.py`, venv when requirements change, unit
+from `systemd/*.service` with its `@...@` paths filled in), then a restart if
+the service is enabled.
+
 **Never** hand-`cp` files into #2 or #3, and never edit them directly. Release
 flow is commit + push + tag; users install with `omarchy plugin add`.
 
@@ -91,7 +110,12 @@ python3 tools/smoke_daemon.py    # boots the real daemon on a real socket,
 ./tools/lint-qml.sh              # qmllint against the installed Omarchy shell
 ruff check backend tests tools
 ./tools/check-version.sh         # manifest.json version == DAEMON_VERSION
+shellcheck scripts/*.sh          # in .venv (shellcheck-py)
 ```
+
+`tests/test_nav_replay.py` replays two captured sessions (titles stripped)
+through the reader and `NavAttribution`; a change to navigation or launch
+attribution moves its expected counts, so update them on purpose.
 
 **`tools/lint-qml.sh` is not optional.** The QML front end has no unit tests,
 and a bad property assignment does not fail until the shell reloads. It once
@@ -116,7 +140,7 @@ blocks was a place this bug could recur.
 
 ```sh
 # daemon answers over the real socket
-echo '{"v":1,"id":1,"command":"stats","window":"today"}' | \
+echo '{"v":2,"id":1,"command":"stats","window":"today"}' | \
   socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/omarchy-adoption-tracker/daemon.sock"
 
 # QML loaded cleanly (no plugin errors)
@@ -132,18 +156,38 @@ has a `.venv`.
 
 ## Key behaviors to preserve
 
-- **Mouse counts only deliberate actions:** button clicks (`BTN_*`), wheel
-  scrolls (`REL_WHEEL`/`REL_HWHEEL`/hi-res), and **two-finger trackpad
-  scrolls** (`TrackpadScrollDetector`). Single-finger / `REL_X`/`REL_Y` cursor
-  motion is deliberately excluded — don't "fix" this into counting movement.
-- **Trackpad enrollment is explicit.** Only devices whose capabilities
-  advertise `ABS_MT_POSITION_X` get a scroll detector. Do not reintroduce lazy
-  registration from any `EV_ABS` event — that enrolled tablets and lid
-  switches as trackpads.
+- **A navigation is a real focus change.** `FocusTracker` reports one only
+  when the focused window address, workspace, special workspace or monitor
+  changes. Retitles (Hyprland re-emits `activewindow` with the same address),
+  v1 twins of v2 events, layers, and the focus move that comes with a window
+  opening or closing are not navigation.
+- **Any bind is a keyboard cause.** `BindMatcher` is built from every bind
+  `hyprctl binds -j` reports; kinds come from the dispatcher plus two
+  descriptions (launcher menus, cheatsheet). Do not reintroduce allowlists
+  built by matching descriptions: they broke three times.
+- **Pointer motion is a cause, never a count.** A click, wheel tick, touch or
+  motion (relative, or 1 mm of touchpad finger travel) within 0.4 s explains
+  a focus change as mouse; motion alone counts nothing. No cause within 0.4 s
+  is `unattributed`: shown, never part of the share.
+- **Touchpad enrollment is explicit.** Only pointer multitouch devices
+  (`INPUT_PROP_POINTER`, or `BTN_TOOL_FINGER` without props) get a
+  `TrackpadMotion`. Touchscreens, tablets and lid switches report `EV_ABS`
+  too and must not be enrolled.
+- **Held modifiers live in one `ModifierState`,** per device, cleared when the
+  device goes away and on `SYN_DROPPED`. A stuck SUPER turns every later key
+  into a bind.
+- **Only daily counts are stored.** `daily_counts(day, metric, value)` and
+  `key_counts`; no raw event table, no event time of day, so no retention
+  sweep. Schema changes are steps in `storage.MIGRATIONS`, each in one
+  transaction, idempotent, tested against `tests/fixtures/tracker_v1.sql`.
+- **Navigation before `since` is hidden, not deleted.** `meta.nav_model_since`
+  is the first day of the current navigation model; v1 counts are kept as
+  `v1_*` metrics that nothing reads.
+- **WPM:** a burst of n keys types n − 1 characters over its duration; window
+  averages are keystroke-weighted; only bursts of 50+ keys set records.
 - **Nothing blocks the event loop.** Every SQLite call goes through
-  `Daemon._db()` (worker thread + lock); device discovery goes through
-  `asyncio.to_thread`. Adding a synchronous DB call back onto the loop
-  reintroduces the stalls this refactor removed.
+  `Daemon._db()` (worker thread; a lock taken on that thread); device
+  discovery goes through `asyncio.to_thread`.
 - **Shutdown order is load-bearing.** Cancel client tasks *before*
   `server.wait_closed()`, and close storage *last*. Getting this wrong caused
   both a `sqlite3.ProgrammingError` crash-loop and a hang until systemd's
@@ -153,12 +197,12 @@ has a `.venv`.
   protocol error.
 - **`get_log` is bounded.** The panel polls it; returning the whole 400-line
   ring on every poll is what made the shell hitch.
-- **`key_heatmap` is request-only.** The command takes `window` and an
-  optional `device`, and answers with `devices`, `total`, `keys` (each with
-  `code`, `mods`, `count`, `name`) and the `mod_bits` table. Clients read
-  `mod_bits` instead of hardcoding the bitmask. It is never pushed: a flush
-  that wrote only key counts returns False from `Storage.flush`, so typing
-  does not trigger a stats push every two seconds.
+- **`key_heatmap` is request-only.** It is never pushed: a write of key counts
+  alone returns False from `Storage.write`, so typing does not push stats every
+  two seconds.
+- **Tests use public seams.** `ruff` selects `SLF`: tests and tools drive the
+  daemon through `handle_request`, `handle_event`, `flush`, `push_stats`,
+  `load_binds`, and the reader through `attach`, `feed`, `forget`.
 - **Derived arrays are memoized in `StatsPanel.qml`.** Calling a `Fmt.*`
   helper inline in a binding allocates a fresh array, and a fresh array as a
   `Repeater` model rebuilds every delegate.
@@ -169,7 +213,10 @@ has a `.venv`.
 ## Versioning & release
 
 `manifest.json` `version` and `backend/daemon.py` `DAEMON_VERSION` must match;
-`tools/check-version.sh` enforces it and CI runs it. A release is a `v*` tag on
-the default branch — `.github/workflows/release.yml` re-runs the full CI suite,
-checks tag/manifest agreement, and publishes GitHub release notes. There is no
-build artifact: `omarchy plugin add` clones the repository.
+`tools/check-version.sh` enforces it and CI runs it. A release is a `v*` tag
+push on the default branch — `.github/workflows/release.yml` runs only on tag
+pushes, re-runs the full CI suite on the tagged commit, checks tag/manifest
+agreement, and publishes GitHub release notes. There is no build artifact:
+`omarchy plugin add` clones the repository. A change to the socket protocol
+bumps `PROTOCOL_VERSION` with `docs/protocol.md`; a schema change adds a step
+to `storage.MIGRATIONS`, never an edit to a shipped one.

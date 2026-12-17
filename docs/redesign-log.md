@@ -92,3 +92,5 @@ no step.
 | 4 `daily_counts`, migrations, keystroke-weighted WPM, protocol v2, 0.4.0 | 5215850 | v1 fixture from v1 code; live-DB copy (above); pytest, ruff, smoke, check-version |
 | 4b protocol.md: exact WPM definitions | a52abf5 | doc only |
 | 5 `layout` in `key_heatmap`, `hyprctl.py`, SLF lint on tests and tools | ffd78d9 | pytest, ruff, smoke |
+| 6 `setup.sh --update` as the one install step, unit paths from the data dir, tag-only release, migration under the write lock | 420c937 | `setup.sh --update` in a sandbox HOME (stale module removed, unit rendered, `systemd-analyze verify`); shellcheck; pytest |
+| 7 AGENTS.md and README for the new model | this commit | doc only; all checks |

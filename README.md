@@ -13,8 +13,8 @@ lean on Hyprland's keyboard-driven workflow versus the mouse:
   combination, for a heatmap and for keyboard-layout work
 
 Everything is derived and aggregated locally. **No keystroke log, typed text,
-or key order is ever stored**: only timings, counts, and a per-day press count
-for each key. **No network calls.**
+key order or event time is ever stored**: only one number per day for each
+metric, and a per-day press count for each key. **No network calls.**
 
 ---
 
@@ -87,8 +87,10 @@ omarchy plugin update io.github.gio1612.omarchy-adoption
 bash ~/.config/omarchy/plugins/io.github.gio1612.omarchy-adoption/scripts/setup.sh
 ```
 
-Re-running `setup.sh` is safe and idempotent; it refreshes the daemon code and
-restarts the service. Your database is untouched.
+Re-running `setup.sh` is safe and idempotent; it refreshes the daemon code,
+removes modules the new version no longer has, and restarts the service. The
+database is migrated in place on the daemon's first start (0.4 turns the raw
+event tables into daily counts, once).
 
 ### Upgrading from a pre-0.2 install
 
@@ -117,9 +119,13 @@ kept in case you reinstall.
 
 ## Privacy
 
-- Raw keyboard/mouse events are classified in memory and discarded
-  immediately — only derived aggregates (WPM values, keyboard/mouse event
-  counts, timestamps) ever reach disk.
+- Raw keyboard, mouse and Hyprland events are classified in memory and
+  discarded. Pointer positions are compared and dropped; only "the pointer
+  moved" is used, as a possible cause of the next focus change.
+- What reaches disk is daily counts: for each local day, one number per metric
+  (typing bursts, keystrokes, typing time, the day's fastest burst, navigations
+  by keyboard / mouse / unattributed, app launches by keybind / menu,
+  cheatsheet opens). No event is stored with its time of day.
 - Per-key usage is a histogram. For each day it stores one row per
   keyboard name, key code, and set of held modifiers (Shift, Ctrl, Alt, AltGr,
   Super), with the number of presses. It stores no time of day, no order of
@@ -127,11 +133,9 @@ kept in case you reinstall.
   be rebuilt from it. It does show which keys you use and how often, so
   treat the database file as private.
 - All data lives in one local SQLite file:
-  `~/.local/share/omarchy-adoption-tracker/tracker.db`.
+  `$XDG_DATA_HOME/omarchy-adoption-tracker/tracker.db`
+  (`~/.local/share/...` by default). Both tables are kept indefinitely.
 - No network calls, anywhere, ever.
-- Raw per-event rows are pruned after 90 days; the small daily aggregate
-  rollup and the per-key counts are kept indefinitely so long-term trends
-  survive. The sweep runs at most once per local day.
 
 ## Stats windows & records
 
@@ -140,16 +144,21 @@ The widget's `window` setting selects the displayed range: **Today**,
 Today's numbers reset at local midnight by construction.
 
 Because each day resets, the panel also keeps a **Best of the best** list of
-all-time personal bests:
+all-time personal bests, each with the first day it was reached:
 
-- Fastest typing burst (WPM) and when it happened
-- Most keystrokes in a single day
-- Most keyboard-driven day (highest keyboard nav %, among days with at least
-  20 navigation events so a 2-event day can't top the board)
+- Fastest typing burst (WPM), among bursts of at least 50 keystrokes, so a
+  short flurry cannot set it
+- Most keyboard-driven day (highest keyboard navigation share, among days with
+  at least 20 attributed navigations, weighted like the split)
 - Most keybind-driven app-launch day (min 5 launches)
 
-Records use raw unweighted counts, so they stay stable if you later change the
-calibration weight.
+WPM counts the characters typed after a burst's first keystroke over the
+burst's duration, 5 characters to a word; a window's average weighs every
+keystroke equally rather than averaging bursts.
+
+Navigation and launch counts start on the day this version first ran
+(`since` in the protocol). Counts from earlier versions measured window-title
+changes as navigation, so they are kept in the database but not shown.
 
 ## Calibration
 
@@ -166,12 +175,13 @@ events when the split percentage is computed.
 Set it live without restarting the daemon:
 
 ```sh
-echo '{"v":1,"id":1,"command":"set_mouse_weight","value":2.0}' | \
+echo '{"v":2,"id":1,"command":"set_mouse_weight","value":2.0}' | \
   socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/omarchy-adoption-tracker/daemon.sock
 ```
 
-Values are clamped to `[0.1, 10.0]`. Only the *percentage* is weighted — raw
-counts are always reported unweighted.
+Values outside `[0.1, 10.0]` are refused. Only the *percentage* is weighted —
+raw counts are always reported unweighted. Unattributed navigations are shown
+but never part of the share.
 
 ## Key heatmap export
 
@@ -193,35 +203,42 @@ The `devices` list in the JSON output gives the keyboard names to pass to
 
 A small Python daemon (`backend/daemon.py`) reads:
 
-- `/dev/input/event*` for typing bursts, per-key press counts, and deliberate
-  pointer actions —
-  **button clicks, wheel scrolls and two-finger trackpad scrolls only;
-  single-finger/cursor movement is ignored on purpose**;
-- Hyprland's own IPC event socket for window/workspace changes and
-  `openwindow` events;
-- the raw `SUPER+K` cheatsheet combo off the keyboard stream.
+- `/dev/input/event*` for typing bursts, per-key press counts, presses of any
+  Hyprland bind, and pointer input (clicks, wheel, touch, pointer motion);
+- Hyprland's event socket for real changes of the focused window, workspace,
+  special workspace or monitor, and for windows opening;
+- `hyprctl binds -j` for the binds, and `hyprctl devices -j` for the keyboard
+  layout. It never changes Hyprland's configuration.
 
-It writes SQLite aggregates and serves them to the bar widget over a local Unix
-socket (`$XDG_RUNTIME_DIR/omarchy-adoption-tracker/daemon.sock`), one JSON
-object per line. See `DESIGN.md` for the full breakdown of the typing-speed and
-attribution algorithms, including their known limitations.
+A **navigation** is a real focus change, not a window retitling itself and not
+the focus move that comes with a window opening or closing. Its cause is the
+latest input within 0.4 s before it: a bind press is the keyboard; a click,
+wheel tick, touch or pointer motion is the mouse (with `follow_mouse`, hovering
+moves focus); nothing is unattributed. Pointer motion is never counted on its
+own. An **app launch** is a window that opens within 3 s of a bind press
+(keybind) or 12 s of opening the Omarchy or apps menu (menu); a launch bind
+that focuses an app already running counts too.
+
+It writes daily counts to SQLite and serves them to the bar widget over a local
+Unix socket (`$XDG_RUNTIME_DIR/omarchy-adoption-tracker/daemon.sock`), one JSON
+object per line, as specified in [`docs/protocol.md`](docs/protocol.md).
 
 ## Debug audit logging
 
 The panel has a **Debug Audit** toggle (default off) that turns on live,
 in-memory logging of input classification, so you can verify the tracker really
-is seeing your clicks, wheel/trackpad scrolls and keystrokes.
+is seeing your clicks, wheel scrolls, binds and keystrokes.
 
 - The toggle is persisted (`logging_enabled`) and can be set from a socket too:
   ```sh
-  echo '{"v":1,"id":1,"command":"set_logging","enabled":true}' | \
+  echo '{"v":2,"id":1,"command":"set_logging","enabled":true}' | \
     socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/omarchy-adoption-tracker/daemon.sock
   ```
 - While on, the daemon keeps a bounded ring (400 lines) of labels like
-  `device:... mouse:click`, `mouse:wheel`, `mouse:trackpad-scroll`, `key`, and
+  `device:... mouse:click`, `mouse:wheel`, `bind:launch,nav`, `key`, and
   the device names discovered on each rescan. Read it via the panel, or:
   ```sh
-  echo '{"v":1,"id":1,"command":"get_log","limit":50}' | \
+  echo '{"v":2,"id":1,"command":"get_log","limit":50}' | \
     socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/omarchy-adoption-tracker/daemon.sock
   ```
 - **Privacy:** the log lives only in memory, is cleared when you toggle off,
