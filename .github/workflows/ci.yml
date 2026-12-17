@@ -72,6 +72,18 @@ jobs:
       - name: shellcheck
         run: shellcheck --severity=warning scripts/*.sh tools/*.sh
 
+  # ------------------------------------------------------------ front-end JS
+  js:
+    name: node --test (StatsFormat.js)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run tests
+        run: node --test tests/js/*.test.mjs
+
   # ------------------------------------------------------------------- QML
   #
   # The one check that would have caught the bug that took the widget offline:

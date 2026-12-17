@@ -5,104 +5,104 @@ import qs.Ui
 
 import "StatsFormat.js" as Fmt
 
-// The bar-widget's nested popup, loaded by BarWidget.qml's own Loader (per
-// the official docs: "the manifest loads BarWidget.qml; its Loader loads
-// Panel.qml... do not add a second manifest kind for this nested panel").
-// Named StatsPanel.qml rather than literally "Panel.qml": this file's own
-// directory also contains BarWidget.qml, which imports qs.Ui for the
-// BarWidget base type -- qs.Ui itself exports a type named "Panel", so a
-// sibling file also called Panel.qml would leave BarWidget.qml with two
-// candidate meanings for the bare name "Panel".
+// The bar widget's popup, loaded by BarWidget.qml's own Loader. Not named
+// Panel.qml: qs.Ui exports a type called Panel, which BarWidget.qml would
+// then see twice.
 //
-// Extending Panel gives us `opened` (bound to an internal PanelController),
-// open()/close()/toggle()/switchPanel() and `barForeground` for free;
-// manageIpc:false disables Panel's own IpcHandler since BarWidget.qml's
-// Loader already owns open/close for this popup.
-//
-// This file is composition and derivation only. Every visual piece lives in
-// its own component (SplitBar, Sparkline, TrendBars, KeyHeatmap,
-// RecordsList, AuditLogSection) built on the shell's qs.Ui kit. The previous
-// single-file version hand-rolled all of them out of bare Rectangles, which is how it
-// ended up assigning `borderSpec` -- a BorderSurface property -- to a plain
-// Rectangle, failing to load and taking the whole bar widget down with it.
+// It reads the BackendClient directly and owns the requests only the panel
+// needs (records, history, key heatmap, audit log). Every number comes out
+// of StatsFormat.js. Scalars come from one statsView binding; arrays from
+// history, records and the heatmap are kept in their own properties, so a
+// stats push never hands a Repeater a fresh model.
 Panel {
   id: root
 
   manageIpc: false
 
   required property Item anchorItem
+  required property BackendClient backend
 
-  property string windowKey: "today"
-  property string windowLabel: "Today"
-  property bool connectedToDaemon: false
-  property bool inputBlocked: false
-  property var inputHealth: null
-  property bool hasData: false
-  property real wpmAvg: 0
-  property real wpmLast: 0
-  property int navKeyboardCount: 0
-  property int navMouseCount: 0
-  property real mouseWeight: 1.0
-  property var navKeyboardPct: null
-  property int cheatsheetCount: 0
-  property int appLaunchKeybindCount: 0
-  property int appLaunchPanelCount: 0
-  property var appLaunchKeybindPct: null
-  property var records: null
-  property var history: null
-  property bool loggingEnabled: false
-  property var logLines: []
-  property int logTotal: 0
-  property var keyHeatmap: null
-  property string keyDevice: ""
-  // The modifier filter only reshapes the last answer, so it stays here
-  // rather than costing a request.
+  signal windowSelected(string key)
+
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property string status: Fmt.panelStatus(backend.connected, backend.lastStats)
+  readonly property bool hasData: backend.connected && !!backend.lastStats
+                                  && !!backend.lastStats.has_data
+  readonly property var view: Fmt.statsView(backend.lastStats, Commons.I18n.formatNumber)
+
+  readonly property var trendBars: Fmt.trendBars(backend.lastHistory)
+  readonly property var spark: Fmt.sparkline(backend.lastHistory)
+  readonly property int historyDays: Fmt.historySeries(backend.lastHistory).length
+  readonly property string oldestDay: trendBars.length > 0 ? Fmt.shortDay(trendBars[0].day) : ""
+  readonly property var recordCards: Fmt.recordCards(backend.lastRecords, Commons.I18n.formatNumber)
+
+  // The modifier filter only reshapes the last answer; the keyboard filter
+  // is a new request.
   property string keyFilter: "all"
+  property string keyDevice: ""
+  readonly property var keyView: Fmt.keyHeatmapView(backend.lastKeyHeatmap, keyFilter, 10,
+                                                    Commons.I18n.formatNumber)
+  readonly property var keyDeviceOptions: Fmt.keyDeviceOptions(backend.lastKeyHeatmap, keyDevice)
+  readonly property bool hasKeys: backend.connected && keyView.total > 0
 
-  signal toggleLogging()
-  signal refreshLog()
-  signal keyDeviceSelected(string device)
+  property bool diagnosticsOpen: false
+  readonly property int auditLogLimit: 120
 
-  // --- derived series -------------------------------------------------------
-  //
-  // Each of these is computed once when `history` / `records` changes and then
-  // reused by every consumer. Calling the Fmt helpers inline in bindings (as
-  // this file used to) allocated a fresh array on every re-evaluation, and
-  // handing a fresh array to a Repeater rebuilds every delegate -- so a stats
-  // push rebuilt the whole panel instead of updating a few numbers.
+  // Records and history change on a day boundary and the heatmap is a
+  // window-long aggregate: all three are fetched when the panel opens (or
+  // the daemon comes back while it is open), never on a stats push.
+  function refresh() {
+    if (!opened || !backend.connected) return
+    backend.requestRecords()
+    backend.requestHistory(14)
+    backend.requestKeyHeatmap(keyDevice)
+  }
 
-  readonly property var historySeries: Fmt.historySeries(history)
-  readonly property var sparkPoints: Fmt.wpmSparkPoints(history)
-  readonly property bool hasWpmTrend: Fmt.hasWpmTrend(history)
-  readonly property var trendBars: Fmt.keyboardTrendBars(history)
-  readonly property var recordCards: Fmt.recordCards(records)
-  readonly property var cheatsheetTrend: Fmt.cheatsheetTrend(history)
-  readonly property var appLaunchTrend: Fmt.appLaunchTrend(history)
-  readonly property string oldestDayLabel:
-    historySeries.length > 0 ? Fmt._shortDay(historySeries[0].day) : ""
-  readonly property string trendTitle: historySeries.length + "-day trend"
-  readonly property var keyView: Fmt.keyHeatmapView(keyHeatmap, keyFilter, 10)
-  readonly property var keyDeviceOptions: Fmt.keyDeviceOptions(keyHeatmap, keyDevice)
+  onOpenedChanged: refresh()
+  onKeyDeviceChanged: if (opened) backend.requestKeyHeatmap(keyDevice)
 
-  // "No input access" outranks "no data yet": the second is what the user
-  // saw for as long as the first was true, with nothing pointing at the
-  // actual cause.
-  readonly property bool showEmptyState: connectedToDaemon && !hasData && !inputBlocked
+  Connections {
+    target: root.backend
+    function onConnectedChanged() { root.refresh() }
+    function onWindowChanged() { if (root.opened) root.backend.requestKeyHeatmap(root.keyDevice) }
+  }
+
+  component SectionHeader: Item {
+    id: sectionHeader
+    property string text: ""
+    property string note: ""
+    width: parent ? parent.width : 0
+    height: Math.max(headerLabel.implicitHeight, noteLabel.implicitHeight)
+
+    PanelSectionHeader {
+      id: headerLabel
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      text: sectionHeader.text
+      foreground: root.barForeground
+      fontFamily: root.fontFamily
+    }
+
+    Text {
+      id: noteLabel
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: sectionHeader.note
+      color: Qt.darker(root.barForeground, 1.5)
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+  }
 
   KeyboardPanel {
     id: keyboardPanel
     anchorItem: root.anchorItem
-    // `owner` is not optional, despite its "property var owner: null" default.
-    // KeyboardPanel.close() -- reached by an outside click, and by the bar
-    // handing the popout to another widget -- does `root.open = false` when it
-    // has no owner, and that ASSIGNMENT destroys the `open: root.opened`
-    // binding below. The panel then never reopens, however often `opened`
-    // flips, until the shell restarts. With an owner, close() delegates to
-    // Panel.close() -> PanelController.hide() and the binding survives.
-    //
-    // It also makes `coordinatorKey` the Panel rather than this window, so
-    // Bar.requestPopout finds the closeForPopoutSwitch() Panel provides
-    // instead of falling through to the binding-breaking close().
+    // `owner` is not optional. Without it KeyboardPanel.close() (an outside
+    // click, or the bar handing the popout to another widget) assigns
+    // `open = false`, destroying the `open: root.opened` binding below, and
+    // the panel never reopens until the shell restarts. With an owner it
+    // goes through Panel.close() and the binding survives.
     owner: root
     bar: root.bar
     open: root.opened
@@ -110,21 +110,19 @@ Panel {
     contentHeight: fittedContentHeight(keyboardPanel.loadedContentHeight)
     focusTarget: keyboardPanel.loadedContent
 
-    // Built the first time the panel opens rather than at shell startup on
-    // every monitor, and kept after that.
+    // Built the first time the panel opens, and kept after that.
     content: PanelKeyCatcher {
       anchors.fill: parent
-      implicitHeight: header.height + Style.spacing.lg + contentColumn.implicitHeight
+      implicitHeight: header.height + Style.spacing.xl + contentColumn.implicitHeight
       onCloseRequested: root.close()
 
-      // 2.0 Header row (all states). Pinned outside the scroll area so the
-      // window pill stays visible while the body scrolls.
+      // Pinned outside the scroll area so the window choice stays visible.
       Item {
         id: header
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        height: Math.max(titleText.implicitHeight, windowPill.height)
+        height: Math.max(titleText.implicitHeight, windowButtons.implicitHeight)
 
         Text {
           id: titleText
@@ -133,45 +131,32 @@ Panel {
           textFormat: Text.PlainText
           text: "Adoption Tracker"
           color: root.barForeground
-          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.family: root.fontFamily
           font.bold: true
           font.pixelSize: Style.font.subtitle
         }
 
-        BorderSurface {
-          id: windowPill
+        ButtonGroup {
+          id: windowButtons
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          height: Style.space(20)
-          width: pillLabel.implicitWidth + Style.spacing.huge
-          radius: Style.cornerRadius > 0 ? height / 2 : 0
-          color: root.connectedToDaemon ? Style.selectedAccentFill : Style.normalFill
-          borderSpec: Border.flat(
-            root.connectedToDaemon ? Commons.Color.accent : root.barForeground,
-            Style.space(1))
-
-          Text {
-            id: pillLabel
-            anchors.centerIn: parent
-            textFormat: Text.PlainText
-            text: root.windowLabel.toUpperCase()
-            color: root.connectedToDaemon ? Commons.Color.accent : Util.alpha(root.barForeground, 0.6)
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.bold: true
-            font.pixelSize: Style.font.caption
-            font.letterSpacing: 1
-          }
+          spacing: Style.spacing.sm
+          options: Fmt.windowOptions()
+          value: root.backend.window
+          foreground: root.barForeground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          focusable: false
+          onChanged: function(value) { root.windowSelected(value) }
         }
       }
 
-      // The body scrolls. With every section visible the content can exceed
-      // the panel's available height, and KeyboardPanel simply clips at that
-      // point -- previously the records and Debug Audit sections just vanished
-      // off the bottom with no way to reach them.
+      // The body scrolls: with every section shown it can be taller than
+      // the screen, and KeyboardPanel clips at that point.
       Flickable {
         id: body
         anchors.top: header.bottom
-        anchors.topMargin: Style.spacing.lg
+        anchors.topMargin: Style.spacing.xl
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -183,340 +168,272 @@ Panel {
         Column {
           id: contentColumn
           width: body.width
-          spacing: Style.spacing.lg
+          spacing: Style.spacing.xl
 
-          // 2.1 State: not connected
-          Column {
+          StatusBanner {
             width: parent.width
-            visible: !root.connectedToDaemon
-            spacing: Style.spacing.lg
-            topPadding: Style.spacing.xxl
-
-            Text {
-              anchors.horizontalCenter: parent.horizontalCenter
-              textFormat: Text.PlainText
-              text: "🔌"
-              font.pixelSize: Style.font.heading
-              opacity: 0.55
-            }
-            Text {
-              width: parent.width
-              horizontalAlignment: Text.AlignHCenter
-              textFormat: Text.PlainText
-              text: "Not connected"
-              color: root.barForeground
-              font.family: root.bar ? root.bar.fontFamily : Style.font.family
-              font.bold: true
-              font.pixelSize: Style.font.body
-            }
-            Text {
-              width: parent.width
-              horizontalAlignment: Text.AlignHCenter
-              wrapMode: Text.WordWrap
-              textFormat: Text.PlainText
-              text: "Run the plugin's scripts/setup.sh once to start tracking (see its README)."
-              color: Qt.darker(root.barForeground, 1.5)
-              font.family: root.bar ? root.bar.fontFamily : Style.font.family
-              font.pixelSize: Style.font.bodySmall
-            }
-            Rectangle {
-              anchors.horizontalCenter: parent.horizontalCenter
-              width: codeText.implicitWidth + Style.spacing.huge
-              height: codeText.implicitHeight + Style.spacing.lg
-              radius: Style.cornerRadius
-              color: Style.normalFill
-              Text {
-                id: codeText
-                anchors.centerIn: parent
-                textFormat: Text.PlainText
-                text: "scripts/setup.sh"
-                color: root.barForeground
-                font.family: "monospace"
-                font.pixelSize: Style.font.bodySmall
-              }
-            }
+            status: root.status
+            inputHealth: root.backend.lastStats ? root.backend.lastStats.input_health : null
+            inSpan: root.view.window.inSpan
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
           }
 
-          // 2.1b State: connected, but locked out of /dev/input
-          BorderSurface {
-            width: parent.width
-            visible: root.connectedToDaemon && root.inputBlocked
-            height: visible ? inputWarnColumn.implicitHeight + Style.spacing.xxl : 0
-            radius: Style.cornerRadius
-            color: Util.alpha(Commons.Color.urgent, 0.12)
-            borderSpec: Border.flat(Commons.Color.urgent, Style.space(1))
-
-            Column {
-              id: inputWarnColumn
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.spacing.lg
-              anchors.rightMargin: Style.spacing.lg
-              spacing: Style.spacing.sm
-
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                text: "⚠  No input access"
-                color: Commons.Color.urgent
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.bold: true
-                font.pixelSize: Style.font.bodySmall
-              }
-              Text {
-                width: parent.width
-                wrapMode: Text.WordWrap
-                textFormat: Text.PlainText
-                text: Fmt.formatInputWarning(root.inputHealth)
-                color: root.barForeground
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Style.font.caption
-              }
-              Text {
-                width: parent.width
-                wrapMode: Text.WrapAnywhere
-                textFormat: Text.PlainText
-                text: "sudo usermod -aG input $USER   # then log out and back in"
-                color: Qt.darker(root.barForeground, 1.3)
-                font.family: "monospace"
-                font.pixelSize: Style.font.caption
-              }
-            }
-          }
-
-          // 2.2 State: connected, no data yet
+          // Adoption
           Column {
             width: parent.width
-            visible: root.showEmptyState
-            spacing: Style.spacing.md
-            topPadding: Style.spacing.xxl
-
-            Text {
-              anchors.horizontalCenter: parent.horizontalCenter
-              textFormat: Text.PlainText
-              text: "⏳"
-              font.pixelSize: Style.font.heading
-              opacity: 0.55
-            }
-            Text {
-              width: parent.width
-              horizontalAlignment: Text.AlignHCenter
-              wrapMode: Text.WordWrap
-              textFormat: Text.PlainText
-              text: "No data yet for " + root.windowLabel.toLowerCase() + "."
-              color: Qt.darker(root.barForeground, 1.4)
-              font.family: root.bar ? root.bar.fontFamily : Style.font.family
-              font.pixelSize: Style.font.bodySmall
-            }
-          }
-
-          // 2.3 State: connected, has data
-          Column {
-            width: parent.width
-            visible: root.connectedToDaemon && root.hasData
+            visible: root.hasData
             spacing: Style.spacing.lg
 
-            // 2.3.1 WPM hero + sparkline
-            PanelSectionHeader {
-              text: "TYPING SPEED"
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+            SectionHeader {
+              text: "ADOPTION · " + root.view.window.title.toUpperCase()
+              note: root.view.since !== "" ? "since " + root.view.since : ""
             }
 
             Row {
+              id: tiles
               width: parent.width
               spacing: Style.spacing.lg
+              readonly property real tileWidth: (width - spacing) / 2
+              readonly property real tileHeight: Math.max(navTile.implicitHeight,
+                                                          launchTile.implicitHeight)
 
-              Text {
-                textFormat: Text.PlainText
-                text: Math.round(root.wpmAvg)
-                color: root.barForeground
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.bold: true
-                font.pixelSize: Style.font.displayLarge
+              StatTile {
+                id: navTile
+                width: tiles.tileWidth
+                height: tiles.tileHeight
+                label: "Keyboard navigation"
+                value: root.view.nav.value
+                delta: root.view.nav.delta
+                caption: root.view.nav.caption
+                foreground: root.barForeground
+                fontFamily: root.fontFamily
               }
-              Column {
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: Style.spacing.sm
-                spacing: 0
-                Text {
-                  textFormat: Text.PlainText
-                  text: "WPM avg"
-                  color: Qt.darker(root.barForeground, 1.4)
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.caption
-                }
-                Text {
-                  visible: root.wpmLast > 0
-                  textFormat: Text.PlainText
-                  text: "last burst " + Math.round(root.wpmLast)
-                  color: Qt.darker(root.barForeground, 1.4)
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.caption
-                }
+
+              StatTile {
+                id: launchTile
+                width: tiles.tileWidth
+                height: tiles.tileHeight
+                label: "Keybind launches"
+                value: root.view.launch.value
+                delta: root.view.launch.delta
+                caption: root.view.launch.caption
+                foreground: root.barForeground
+                fontFamily: root.fontFamily
               }
             }
 
-            Sparkline {
+            Text {
               width: parent.width
-              visible: root.hasWpmTrend
-              points: root.sparkPoints
-            }
-
-            // 2.3.2 Keyboard vs. mouse
-            PanelSectionHeader {
-              text: "KEYBOARD VS MOUSE"
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-            }
-
-            SplitBar {
-              width: parent.width
-              animated: root.opened
-              percent: root.navKeyboardPct
-              leadingLabel: "KBD " + Math.round(root.navKeyboardPct || 0) + "%"
-              trailingLabel: Math.round(100 - (root.navKeyboardPct || 0)) + "% MOUSE"
-              emptyText: "No navigation recorded yet"
-              caption: Fmt.formatNavCaption(root.navKeyboardCount, root.navMouseCount,
-                                            root.mouseWeight)
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+              textFormat: Text.PlainText
+              text: root.view.cheatsheet
+              wrapMode: Text.WordWrap
+              color: Qt.darker(root.barForeground, 1.2)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
             }
 
             TrendBars {
               width: parent.width
               animated: root.opened
               bars: root.trendBars
-              title: root.trendTitle
-              oldestLabel: root.oldestDayLabel
+              title: "Keyboard navigation share by day · last " + root.historyDays + " days"
+              oldestLabel: root.oldestDay
               foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+              fontFamily: root.fontFamily
+            }
+          }
+
+          PanelSeparator {
+            visible: root.hasData
+            foreground: root.barForeground
+          }
+
+          // Typing
+          Column {
+            width: parent.width
+            visible: root.hasData
+            spacing: Style.spacing.lg
+
+            SectionHeader {
+              text: "TYPING · " + root.view.window.title.toUpperCase()
             }
 
-            // 2.3.3 Cheatsheet line + trend
-            Column {
+            Row {
+              id: typingRow
               width: parent.width
-              spacing: 0
+              spacing: Style.spacing.lg
 
-              Text {
-                width: parent.width
-                wrapMode: Text.WordWrap
-                textFormat: Text.PlainText
-                text: "SUPER+K cheatsheet: " + Fmt.formatCheatsheetCount(root.cheatsheetCount)
-                color: Qt.darker(root.barForeground, 1.3)
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Style.font.bodySmall
+              StatTile {
+                id: wpmTile
+                width: (typingRow.width - typingRow.spacing) / 2
+                label: "Average speed, WPM"
+                value: root.view.typing.value
+                delta: root.view.typing.delta
+                caption: root.view.typing.caption
+                foreground: root.barForeground
+                fontFamily: root.fontFamily
               }
-              Text {
-                width: parent.width
-                wrapMode: Text.WordWrap
-                visible: root.cheatsheetTrend !== null
-                textFormat: Text.PlainText
-                text: Fmt.formatCheatsheetTrendCaption(root.cheatsheetTrend)
-                color: Qt.darker(root.barForeground, 1.6)
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Style.font.caption
+
+              Column {
+                width: (typingRow.width - typingRow.spacing) / 2
+                spacing: Style.spacing.sm
+
+                Text {
+                  id: sparkTitle
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: "Daily average · last " + root.historyDays + " days"
+                  elide: Text.ElideRight
+                  color: Qt.darker(root.barForeground, 1.3)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                Sparkline {
+                  id: sparkChart
+                  width: parent.width
+                  height: Math.max(sparkChart.implicitHeight,
+                                   wpmTile.height - sparkTitle.implicitHeight
+                                   - sparkCaption.implicitHeight - 2 * parent.spacing)
+                  visible: sparkChart.hasLine
+                  chart: root.spark
+                  foreground: root.barForeground
+                  fontFamily: root.fontFamily
+                }
+
+                Text {
+                  id: sparkCaption
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: root.spark.points.length > 0
+                    ? "low " + Math.round(root.spark.low) + " · high " + Math.round(root.spark.high) + " WPM"
+                    : "Needs two days of typing"
+                  elide: Text.ElideRight
+                  color: Qt.darker(root.barForeground, 1.5)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
               }
             }
+          }
 
-            // 2.3.4 App launches: keybind vs. panel
-            PanelSectionHeader {
-              text: "APP LAUNCHES"
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-            }
+          PanelSeparator {
+            visible: root.hasKeys
+            foreground: root.barForeground
+          }
 
-            SplitBar {
-              width: parent.width
-              animated: root.opened
-              percent: root.appLaunchKeybindPct
-              leadingLabel: "Keybind " + Math.round(root.appLaunchKeybindPct || 0) + "%"
-              trailingLabel: Math.round(100 - (root.appLaunchKeybindPct || 0)) + "% Panel"
-              emptyText: "No app launches recorded yet"
-              valueFontSize: Style.font.bodySmall
-              barHeight: Style.space(8)
-              caption: Fmt.formatAppLaunchCaption(root.appLaunchKeybindCount,
-                                                  root.appLaunchPanelCount)
-              trendCaption: root.appLaunchTrend !== null
-                ? Fmt.formatAppLaunchTrendCaption(root.appLaunchTrend) : ""
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-            }
+          // Keys
+          Column {
+            width: parent.width
+            visible: root.hasKeys
+            spacing: Style.spacing.lg
 
-            // 2.3.5 Per-key heatmap. Hidden, not empty, against a daemon
-            // too old to answer key_heatmap.
-            PanelSectionHeader {
-              visible: root.keyHeatmap !== null
-              text: "KEYS"
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+            SectionHeader {
+              text: "KEYS · " + root.view.window.title.toUpperCase()
+              note: root.keyView.layoutName
             }
 
             KeyHeatmap {
               width: parent.width
-              visible: root.keyHeatmap !== null
               view: root.keyView
               filters: Fmt.KEY_FILTERS
               filter: root.keyFilter
               deviceOptions: root.keyDeviceOptions
               device: root.keyDevice
-              caption: Fmt.formatKeyTotal(root.keyView.total, root.keyFilter)
+              caption: Fmt.formatKeyTotal(root.keyView.total, root.keyFilter,
+                                          Commons.I18n.formatNumber)
               foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+              fontFamily: root.fontFamily
               onFilterSelected: function(value) { root.keyFilter = value }
-              onDeviceSelected: function(value) { root.keyDeviceSelected(value) }
+              onDeviceSelected: function(value) { root.keyDevice = value }
             }
           }
 
-          // 2.4 Records
           PanelSeparator {
-            visible: recordsList.visible
+            visible: records.visible
             foreground: root.barForeground
           }
 
-          RecordsList {
-            id: recordsList
+          // Personal bests
+          Column {
+            id: records
             width: parent.width
-            visible: root.connectedToDaemon && root.recordCards.length > 0
-            cards: root.recordCards
-            foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+            visible: root.backend.connected && root.recordCards.length > 0
+            spacing: Style.spacing.lg
+
+            SectionHeader {
+              text: "PERSONAL BESTS · ALL TIME"
+            }
+
+            RecordsList {
+              width: parent.width
+              cards: root.recordCards
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+            }
           }
 
-          // 2.5 Debug audit logging
           PanelSeparator {
-            visible: auditSection.visible
+            visible: root.backend.connected
             foreground: root.barForeground
           }
 
-          AuditLogSection {
-            id: auditSection
+          // Diagnostics, collapsed by default.
+          Column {
             width: parent.width
-            visible: root.connectedToDaemon
-            loggingEnabled: root.loggingEnabled
-            lines: root.logLines
-            totalLines: root.logTotal
-            foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-            onToggleRequested: root.toggleLogging()
-            onRefreshRequested: root.refreshLog()
+            visible: root.backend.connected
+            spacing: Style.spacing.lg
+
+            Button {
+              width: parent.width
+              leftAlign: true
+              text: "Diagnostics"
+              iconText: root.diagnosticsOpen ? Fmt.GLYPH.expand : Fmt.GLYPH.collapse
+              iconSize: Style.font.bodySmall
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              onClicked: root.diagnosticsOpen = !root.diagnosticsOpen
+            }
+
+            Text {
+              width: parent.width
+              visible: root.diagnosticsOpen
+              textFormat: Text.PlainText
+              text: Fmt.inputHealthLine(root.backend.lastStats ? root.backend.lastStats.input_health : null,
+                                        Commons.I18n.formatNumber)
+              wrapMode: Text.WordWrap
+              color: Qt.darker(root.barForeground, 1.3)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            AuditLogSection {
+              width: parent.width
+              visible: root.diagnosticsOpen
+              loggingEnabled: root.backend.loggingEnabled
+              lines: root.backend.lastLog
+              totalLines: root.backend.lastLogTotal
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+              onToggleRequested: root.backend.setLogging(!root.backend.loggingEnabled)
+              onRefreshRequested: root.backend.requestLog(root.auditLogLimit)
+            }
           }
         }
       }
     }
   }
 
-  // Tail the audit log while it is actually on screen. 2s rather than 1s,
-  // and gated on the panel being open, the section being visible, and
-  // logging being enabled -- this timer used to run at 1Hz and rebuild the
-  // whole log list on every tick. triggeredOnStart makes it the one place
-  // the log is fetched, on open and when logging is switched on.
+  // Tail the audit log only while it is on screen and logging is on. The
+  // first tick is the one place the log is fetched.
   Timer {
     interval: 2000
-    running: root.opened && root.connectedToDaemon && root.loggingEnabled
+    running: root.opened && root.diagnosticsOpen && root.backend.connected
+             && root.backend.loggingEnabled
     repeat: true
     triggeredOnStart: true
-    onTriggered: root.refreshLog()
+    onTriggered: root.backend.requestLog(root.auditLogLimit)
   }
 }

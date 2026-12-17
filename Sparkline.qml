@@ -2,69 +2,107 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 
-// WPM trend sparkline. `points` is a pre-normalized [{x: 0..1, y: 0..1|null}]
-// series from StatsFormat.wpmSparkPoints -- a null y is a day with no typing,
-// which breaks the line rather than interpolating across it.
-//
-// The caller owns the derivation and passes the finished array in. Calling
-// the Fmt helper inline in this binding, as the old panel did, re-derived the
-// whole series on every repaint trigger.
-Canvas {
+// Daily WPM line on a fixed zero floor. `chart` is StatsFormat.sparkline():
+// {points: [{x, y: 0..1|null}], low, high, ceiling}. A null y is a day with
+// no typing and breaks the line. The scale's ends are labelled on the right.
+Item {
   id: root
 
-  property var points: []
+  property var chart: null
   property color lineColor: Commons.Color.accent
+  property color foreground: Commons.Color.foreground
+  property string fontFamily: Style.font.family
   property int strokeWidth: Style.space(2)
-  property int dotRadius: Style.space(2)
-  property int verticalPadding: Style.space(3)
+  property int dotRadius: Style.space(3)
 
+  readonly property var points: chart ? chart.points : []
   readonly property bool hasLine: !!points && points.length >= 2
 
-  height: Style.space(32)
+  implicitHeight: Style.space(56)
 
-  onPointsChanged: requestPaint()
-  onWidthChanged: requestPaint()
-  onHeightChanged: requestPaint()
-  onLineColorChanged: requestPaint()
+  Text {
+    id: ceilingLabel
+    anchors.right: parent.right
+    anchors.top: parent.top
+    textFormat: Text.PlainText
+    text: root.chart ? String(root.chart.ceiling) : ""
+    color: Qt.darker(root.foreground, 1.6)
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+  }
 
-  onPaint: {
-    var ctx = getContext("2d")
-    ctx.reset()
-    var series = root.points
-    if (!series || series.length < 2) return
+  Text {
+    anchors.right: parent.right
+    anchors.bottom: parent.bottom
+    textFormat: Text.PlainText
+    text: "0"
+    color: Qt.darker(root.foreground, 1.6)
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+  }
 
-    var w = width
-    var h = height
-    var pad = root.verticalPadding
-    var span = h - 2 * pad
+  Rectangle {
+    anchors.left: parent.left
+    anchors.right: canvas.right
+    anchors.bottom: canvas.bottom
+    height: Math.max(1, Style.space(1))
+    color: Util.alpha(root.foreground, 0.25)
+  }
 
-    function px(pt) { return pt.x * w }
-    function py(pt) { return pad + span * (1 - pt.y) }
+  Canvas {
+    id: canvas
+    anchors.left: parent.left
+    anchors.right: ceilingLabel.left
+    anchors.rightMargin: Style.spacing.sm
+    anchors.top: parent.top
+    anchors.bottom: parent.bottom
+    anchors.topMargin: Math.round(ceilingLabel.implicitHeight / 2)
+    anchors.bottomMargin: Math.round(ceilingLabel.implicitHeight / 2)
 
-    ctx.lineWidth = root.strokeWidth
-    ctx.strokeStyle = root.lineColor
-    ctx.lineCap = "round"
-    ctx.lineJoin = "round"
-    ctx.beginPath()
+    onWidthChanged: requestPaint()
+    onHeightChanged: requestPaint()
 
-    var started = false
-    for (var i = 0; i < series.length; i++) {
-      var pt = series[i]
-      if (pt.y === null || pt.y === undefined) { started = false; continue }
-      if (started) ctx.lineTo(px(pt), py(pt))
-      else { ctx.moveTo(px(pt), py(pt)); started = true }
+    Connections {
+      target: root
+      function onPointsChanged() { canvas.requestPaint() }
+      function onLineColorChanged() { canvas.requestPaint() }
     }
-    ctx.stroke()
 
-    // Mark the most recent day that actually has a value.
-    for (var j = series.length - 1; j >= 0; j--) {
-      var last = series[j]
-      if (last.y === null || last.y === undefined) continue
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.reset()
+      var series = root.points
+      if (!root.hasLine) return
+
+      var pad = root.dotRadius
+      var w = width - 2 * pad
+      var h = height
+      function px(pt) { return pad + pt.x * w }
+      function py(pt) { return h * (1 - pt.y) }
+
+      ctx.lineWidth = root.strokeWidth
+      ctx.strokeStyle = root.lineColor
+      ctx.lineCap = "round"
+      ctx.lineJoin = "round"
       ctx.beginPath()
-      ctx.arc(px(last), py(last), root.dotRadius, 0, Math.PI * 2)
-      ctx.fillStyle = root.lineColor
-      ctx.fill()
-      break
+      var started = false
+      for (let i = 0; i < series.length; i++) {
+        const pt = series[i]
+        if (pt.y === null || pt.y === undefined) { started = false; continue }
+        if (started) ctx.lineTo(px(pt), py(pt))
+        else { ctx.moveTo(px(pt), py(pt)); started = true }
+      }
+      ctx.stroke()
+
+      for (let j = series.length - 1; j >= 0; j--) {
+        const last = series[j]
+        if (last.y === null || last.y === undefined) continue
+        ctx.beginPath()
+        ctx.arc(px(last), py(last), root.dotRadius, 0, Math.PI * 2)
+        ctx.fillStyle = root.lineColor
+        ctx.fill()
+        break
+      }
     }
   }
 }

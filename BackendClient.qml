@@ -64,7 +64,7 @@ Item {
       return 0
     }
     var id = nextId++
-    var payload = { v: 1, id: id, command: String(name || "") }
+    var payload = { v: 2, id: id, command: String(name || "") }
     if (fields) {
       for (var key in fields) payload[key] = fields[key]
     }
@@ -110,12 +110,13 @@ Item {
     }
   }
 
-  function requestStats(windowArg) {
-    var w = windowArg || root.window
-    sendCommand("stats", { window: w }, function(ok, result) {
+  function requestStats() {
+    sendCommand("stats", { window: root.window }, function(ok, result) {
       if (ok && result) root.lastStats = result
     })
   }
+
+  onWindowChanged: requestStats()
 
   function requestRecords() {
     sendCommand("records", null, function(ok, result) {
@@ -130,10 +131,10 @@ Item {
   }
 
   // `device` is a keyboard name from the last answer's `devices`, or empty
-  // for every keyboard. A daemon older than key_heatmap answers with an
-  // error, which leaves lastKeyHeatmap null and the section hidden.
-  function requestKeyHeatmap(windowArg, device) {
-    var fields = { window: windowArg || root.window }
+  // for every keyboard. An error leaves lastKeyHeatmap null and the section
+  // hidden.
+  function requestKeyHeatmap(device) {
+    var fields = { window: root.window }
     if (device) fields.device = String(device)
     sendCommand("key_heatmap", fields, function(ok, result) {
       root.lastKeyHeatmap = ok && result ? result : null
@@ -227,7 +228,7 @@ Item {
     }
     reconnectAttempt = 0
     sendCommand("hello", null, null)
-    root.requestStats(root.window)
+    root.requestStats()
   }
 
   Component.onDestruction: resetPending("client destroyed")
@@ -286,6 +287,6 @@ Item {
     interval: 60000
     running: root.connected
     repeat: true
-    onTriggered: root.requestStats(root.window)
+    onTriggered: root.requestStats()
   }
 }

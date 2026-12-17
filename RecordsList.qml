@@ -3,29 +3,17 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// "Best of the best" leaderboard: one card per all-time personal best.
-// `cards` is [{icon, label, value, day}] from StatsFormat.recordCards --
-// already filtered, so an empty array means there is nothing to show and the
-// whole section hides itself.
+// All-time personal bests, one card each. `cards` is [{icon, label, value,
+// day}] from StatsFormat.recordCards: an empty array hides the list.
 Column {
   id: root
 
   property var cards: []
-  property string title: "Best of the best"
   property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
 
   spacing: Style.spacing.md
   visible: !!cards && cards.length > 0
-
-  Text {
-    textFormat: Text.PlainText
-    text: root.title
-    color: root.foreground
-    font.family: root.fontFamily
-    font.bold: true
-    font.pixelSize: Style.font.subtitle
-  }
 
   Repeater {
     model: root.cards
@@ -35,8 +23,7 @@ Column {
       required property var modelData
 
       width: root.width
-      height: Math.max(Style.spacing.controlHeight,
-                       icon.implicitHeight + Style.spacing.xxl)
+      height: Math.max(Style.spacing.controlHeight, labels.implicitHeight + Style.spacing.xxl)
       radius: Style.cornerRadius
       color: Style.normalFill
       borderSpec: Border.none()
@@ -46,8 +33,12 @@ Column {
         anchors.left: parent.left
         anchors.leftMargin: Style.spacing.lg
         anchors.verticalCenter: parent.verticalCenter
+        width: Style.font.icon * 1.5
+        horizontalAlignment: Text.AlignHCenter
         textFormat: Text.PlainText
         text: card.modelData.icon
+        color: Commons.Color.accent
+        font.family: root.fontFamily
         font.pixelSize: Style.font.icon
       }
 
@@ -61,12 +52,13 @@ Column {
         color: Commons.Color.accent
         font.bold: true
         font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
+        font.pixelSize: Style.font.body
       }
 
       Column {
+        id: labels
         anchors.left: icon.right
-        anchors.leftMargin: Style.spacing.lg
+        anchors.leftMargin: Style.spacing.md
         anchors.right: value.left
         anchors.rightMargin: Style.spacing.lg
         anchors.verticalCenter: parent.verticalCenter
