@@ -59,7 +59,12 @@ it (e.g. `"latam"`, `"us"`), or `null` when unknown. The panel picks its key leg
 
 - `keyboard_pct = 100 * keyboard / (keyboard + mouse * mouse_weight)`; `unattributed`
   is shown, never part of the share. `null` when the denominator is 0.
-- `wpm_avg` is keystroke-weighted: total typed characters over total typing time.
+- `wpm_avg` is keystroke-weighted: characters typed over typing time, 5 characters
+  to a word. A burst's first keystroke starts its clock, so a burst of n keystrokes
+  types n − 1 characters in its duration. `null` when the window has no typing time
+  (days whose raw bursts the v1 retention had deleted keep `bursts` and `keystrokes`
+  but no time).
+- `wpm_last` is the most recent burst's WPM, `null` when it ended outside the window.
 - `prev_*` are the same figures for the previous period, `null` for `all` or no data.
 
 ### `history` day entry
@@ -69,7 +74,8 @@ it (e.g. `"latam"`, `"us"`), or `null` when unknown. The panel picks its key leg
  "launch_keybind": 6, "launch_panel": 1, "cheatsheet": 2, "wpm_avg": 55.0, "bursts": 18}
 ```
 
-Nav and launch fields are `null` for days before `since`.
+Nav and launch fields are `null` for days before `since`. `wpm_avg` is computed as in
+`stats`, `null` on a day without typing time.
 
 ### `records` result
 
