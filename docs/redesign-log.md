@@ -29,6 +29,20 @@ Measured 2026-12-17 on the live daemon:
 | 6 | Protocol v2 (`docs/protocol.md`) replaces v1 with no compatibility path. | Daemon and panel always deploy together. | lead |
 | 7 | Deploy automatically when every check is green, then verify live. | | user |
 
+## Replay baseline
+
+`tests/test_nav_replay.py` replays two title-free captures from 2026-12-17 through
+the nav pipeline. The old model (coalesced `activewindow`/`workspace` events,
+attributed to the old nav allowlist or a click/wheel within 0.4 s):
+
+| Capture | Episodes | Keyboard | Mouse | Dropped as unattributed |
+|---|---|---|---|---|
+| `nav_timeline.log` (inputs + events, 7 min) | 16 | 4 | 0 | 12 |
+| `socket2_live.log` (events only, 9 min) | 46 | 0 | 0 | 46 |
+
+In the timeline, the 12 dropped episodes are 4 title-only retitles, 4 hover focus
+changes, 3 special-workspace toggles by bind and 1 focus change by bind.
+
 ## Units landed
 
 | Unit | Commit | Check |

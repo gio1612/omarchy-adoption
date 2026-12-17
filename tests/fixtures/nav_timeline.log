@@ -1,0 +1,356 @@
+# Captured 2026-12-17 on Hyprland with follow_mouse=1: input markers and
+# socket2 v2 events, milliseconds since capture start. Titles, layer names
+# and key identities were never recorded. `bind nav` matched the old nav
+# allowlist, `bind other` was any other SUPER bind; `motion` is sampled
+# every 100 ms.
+52139.6 hypr closelayer>>layer
+89362.1 hypr openlayer>>layer
+90322.1 hypr closelayer>>layer
+91788.7 motion
+91893.7 motion
+91998.6 motion
+92322.9 bind other
+92323.1 hypr activespecialv2>>,,HDMI-A-1
+92323.3 hypr activewindowv2>>55c510d27580
+92651.3 motion
+92778.7 motion
+92883.5 motion
+92988.6 motion
+93093.6 motion
+93198.6 motion
+93303.6 motion
+93753.8 motion
+93858.5 motion
+93963.5 motion
+94068.6 motion
+94436.1 motion
+94540.9 motion
+94646.1 motion
+95082.8 bind other
+95083.3 hypr activewindowv2>>55c511de5cd0
+95083.3 hypr activespecialv2>>special:qconsole,special:qconsole,HDMI-A-1
+95388.7 motion
+95493.4 motion
+95598.4 motion
+95703.4 motion
+95808.4 motion
+95913.4 motion
+96198.7 motion
+96821.0 motion
+96925.9 motion
+97031.2 motion
+97135.9 motion
+97278.5 motion
+97383.4 motion
+97488.4 motion
+97593.5 motion
+97698.4 motion
+97886.1 motion
+98005.9 motion
+98111.1 motion
+98215.9 motion
+98320.9 motion
+98425.9 motion
+98868.5 motion
+98973.3 motion
+99078.3 motion
+99183.3 motion
+99288.3 motion
+99393.3 motion
+99558.6 motion
+99663.6 motion
+99821.2 motion
+99926.0 motion
+100091.1 motion
+100241.0 motion
+100345.8 motion
+100450.9 motion
+100563.5 motion
+100668.3 motion
+100826.0 motion
+100930.9 motion
+101035.7 motion
+101140.8 motion
+101245.8 motion
+101350.9 motion
+101455.9 motion
+101560.8 motion
+101665.8 motion
+101770.8 motion
+101875.7 motion
+102078.5 motion
+102243.5 motion
+102431.0 motion
+102535.8 motion
+102640.7 motion
+102745.7 motion
+102850.6 motion
+102955.6 motion
+103060.7 motion
+103165.8 motion
+103270.8 motion
+103375.7 motion
+103668.2 motion
+103773.2 motion
+103878.2 motion
+103983.2 motion
+104088.2 motion
+104193.4 motion
+104298.1 motion
+104403.2 motion
+104508.1 motion
+104613.2 motion
+104718.2 motion
+104838.2 motion
+104943.8 motion
+105048.2 motion
+105153.2 motion
+105258.1 motion
+105363.2 motion
+105640.9 motion
+105745.6 motion
+105850.7 motion
+105955.7 motion
+106060.6 motion
+106165.7 motion
+106270.6 motion
+106375.7 motion
+106480.6 motion
+106585.6 motion
+106690.6 motion
+106795.7 motion
+106900.6 motion
+107005.5 motion
+107110.6 motion
+107260.9 motion
+107365.6 motion
+107470.7 motion
+107890.8 motion
+107995.6 motion
+108100.5 motion
+108205.5 motion
+108310.6 motion
+108460.8 motion
+108565.5 motion
+108670.5 motion
+108775.5 motion
+108880.5 motion
+108985.6 motion
+109090.5 motion
+109195.7 motion
+109300.7 motion
+109405.7 motion
+109510.7 motion
+109638.3 motion
+127040.8 hypr windowtitlev2>>55c511de5cd0,title
+127040.8 hypr activewindowv2>>55c511de5cd0
+128001.5 hypr windowtitlev2>>55c511de5cd0,title
+128001.5 hypr activewindowv2>>55c511de5cd0
+128095.3 motion
+128200.3 motion
+128372.9 motion
+128477.8 motion
+128567.7 hypr focusedmonv2>>eDP-1,8
+128567.8 hypr activewindowv2>>55c5113764e0
+128582.6 motion
+128717.6 motion
+128822.5 motion
+128995.3 motion
+129100.0 motion
+129239.1 hypr fullscreen>>0
+129256.4 hypr openlayer>>layer
+129602.7 motion
+129707.6 motion
+129977.7 motion
+130082.5 motion
+130187.6 motion
+130292.5 motion
+130397.6 motion
+130502.5 motion
+130720.2 motion
+130825.0 motion
+130990.1 motion
+131515.2 motion
+131620.1 motion
+131725.0 motion
+131807.8 hypr windowtitlev2>>55c511de5cd0,title
+131830.0 motion
+131935.1 motion
+132077.7 motion
+132250.0 motion
+132565.0 motion
+132670.0 motion
+132775.0 motion
+132880.0 motion
+132985.1 motion
+133090.0 motion
+133195.1 motion
+133315.3 click
+133502.5 motion
+133607.7 motion
+133712.4 motion
+134117.4 motion
+134222.4 motion
+134327.7 motion
+134432.4 motion
+134537.4 motion
+134572.9 hypr windowtitlev2>>55c5113764e0,title
+134572.9 hypr activewindowv2>>55c5113764e0
+134642.4 motion
+134747.4 motion
+134852.4 motion
+135332.4 motion
+135437.4 motion
+135542.4 motion
+135647.4 motion
+135774.9 motion
+136022.5 motion
+136127.4 motion
+136232.3 motion
+136337.4 motion
+136442.4 motion
+137042.4 motion
+137177.6 motion
+137282.4 motion
+137500.0 motion
+137604.8 motion
+137710.0 motion
+137814.8 motion
+137919.8 motion
+138024.8 motion
+138317.5 motion
+138497.7 motion
+138625.0 motion
+138729.7 motion
+138834.8 motion
+138939.7 motion
+139044.7 motion
+139149.8 motion
+139254.7 motion
+139359.8 motion
+139637.5 motion
+139742.3 motion
+139892.4 motion
+139997.2 motion
+140109.8 motion
+140897.3 motion
+141131.3 motion
+142869.9 motion
+143289.9 motion
+143439.9 motion
+143552.5 motion
+143657.1 motion
+143762.1 motion
+143867.2 motion
+143972.3 motion
+144197.5 motion
+144445.1 motion
+144617.2 motion
+144752.5 motion
+144857.2 motion
+144962.2 motion
+145067.1 motion
+145172.1 motion
+145277.2 motion
+145434.7 motion
+145539.6 motion
+145644.7 motion
+146484.6 motion
+146589.5 motion
+146694.5 motion
+146799.5 motion
+146904.6 motion
+147009.5 motion
+147137.0 motion
+147446.3 bind other
+147508.8 hypr closewindow>>55c5113764e0
+147509.8 hypr activewindowv2>>
+147864.6 motion
+147977.2 motion
+148082.0 motion
+148186.9 motion
+148292.0 motion
+148397.0 motion
+148502.1 motion
+148614.6 motion
+148719.6 motion
+148824.5 motion
+149493.8 bind nav
+149494.0 hypr focusedmonv2>>HDMI-A-1,1
+149494.2 hypr activespecialv2>>,,HDMI-A-1
+149494.3 hypr activewindowv2>>55c510d27580
+149494.5 hypr activewindowv2>>55c511209880
+149494.5 hypr workspacev2>>2,2
+149494.6 hypr activewindowv2>>55c511209880
+149897.0 motion
+150001.9 motion
+150033.1 hypr activewindowv2>>55c511ad0830
+150107.0 motion
+150212.1 motion
+150317.1 motion
+150400.1 hypr activewindowv2>>55c51126eea0
+150422.0 motion
+150557.2 motion
+150580.3 hypr activewindowv2>>55c511ad0830
+150661.9 motion
+150969.7 motion
+151074.4 motion
+151179.4 motion
+151284.6 motion
+151637.2 motion
+151741.9 motion
+151929.6 motion
+152034.3 motion
+155439.6 hypr windowtitlev2>>55c511ad0830,title
+155439.6 hypr activewindowv2>>55c511ad0830
+160001.3 bind nav
+160002.2 hypr activewindowv2>>55c510d27580
+160002.3 hypr workspacev2>>1,1
+160961.4 bind nav
+160962.2 hypr activewindowv2>>55c511ad0830
+160962.3 hypr workspacev2>>2,2
+161458.8 bind nav
+161459.2 hypr activewindowv2>>55c510d27580
+161459.2 hypr workspacev2>>1,1
+162423.6 bind other
+162423.9 hypr activewindowv2>>55c51247a2f0
+162424.0 hypr activespecialv2>>special:scratchpad,special:scratchpad,HDMI-A-1
+271288.5 hypr windowtitlev2>>55c511ad0830,title
+274012.3 motion
+274117.0 motion
+274222.5 motion
+274327.0 motion
+274432.0 motion
+274537.0 motion
+274642.0 motion
+275677.3 motion
+275782.0 motion
+275887.0 motion
+275992.0 motion
+276097.0 motion
+276202.0 motion
+276306.9 motion
+276411.9 motion
+276517.0 motion
+276622.0 motion
+276726.9 motion
+276832.1 motion
+276936.9 motion
+277147.0 motion
+277252.0 motion
+277356.9 motion
+277462.1 motion
+277566.9 motion
+277671.9 motion
+277777.0 motion
+277882.0 motion
+277986.9 motion
+278091.9 motion
+278196.9 motion
+278301.9 motion
+279494.6 motion
+279599.4 motion
+279704.4 motion
+279809.5 motion
+279914.5 motion
+417588.8 hypr windowtitlev2>>55c511ad0830,title
