@@ -559,6 +559,7 @@ def test_reads_after_close_raise_storage_closed(tmp_path):
     for call in (lambda: store.get_stats("today"),
                  store.get_records,
                  lambda: store.get_daily_history(7),
+                 lambda: store.get_key_heatmap("today"),
                  store.retention_days,
                  store.mouse_weight,
                  store.logging_enabled,
@@ -575,3 +576,82 @@ def test_queueing_after_close_does_not_raise(tmp_path):
     store.close()
     store.queue_nav_event("keyboard", time.time())  # must not raise
     assert store.has_pending() is True
+
+
+# --------------------------------------------------------------- key counts
+
+CORNE, LAPTOP = "DH747 W Corne", "AT Translated Set 2 keyboard"
+KEY_A, KEY_Q, ALTGR = 30, 16, 8
+
+
+def _flush_on(store, monkeypatch, wall_ts):
+    """Key counts land on the local day of the flush; pretend it is `wall_ts`."""
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "time", lambda: wall_ts)
+        store.flush()
+
+
+def test_key_heatmap_accumulates_across_flushes(tmp_path):
+    store = make_storage(tmp_path)
+    store.queue_key_counts({(CORNE, KEY_A, 0): 3, (CORNE, KEY_Q, ALTGR): 1})
+    store.queue_key_counts({(LAPTOP, KEY_A, 0): 2, (CORNE, KEY_A, 0): 1})
+    store.flush()
+    store.queue_key_counts({(CORNE, KEY_A, 0): 4})
+    store.flush()
+
+    heatmap = store.get_key_heatmap("today")
+    assert heatmap["window"] == "today"
+    assert heatmap["device"] is None
+    assert heatmap["devices"] == [{"name": CORNE, "count": 9},
+                                  {"name": LAPTOP, "count": 2}]
+    assert heatmap["keys"] == [{"code": KEY_A, "mods": 0, "count": 10},
+                               {"code": KEY_Q, "mods": ALTGR, "count": 1}]
+    assert heatmap["total"] == 11
+    store.close()
+
+
+def test_key_heatmap_filters_by_device_but_lists_every_device(tmp_path):
+    store = make_storage(tmp_path)
+    store.queue_key_counts({(CORNE, KEY_Q, ALTGR): 5, (LAPTOP, KEY_A, 0): 2})
+    store.flush()
+
+    laptop = store.get_key_heatmap("today", LAPTOP)
+    assert laptop["device"] == LAPTOP
+    assert laptop["keys"] == [{"code": KEY_A, "mods": 0, "count": 2}]
+    assert laptop["total"] == 2
+    assert [d["name"] for d in laptop["devices"]] == [CORNE, LAPTOP]
+    assert store.get_key_heatmap("today", "No Such Keyboard")["total"] == 0
+    store.close()
+
+
+def test_key_heatmap_windows_and_retention(tmp_path, monkeypatch):
+    store = make_storage(tmp_path)
+    now = time.time()
+    for days_ago, count in ((0, 1), (3, 10), (20, 100), (60, 1000)):
+        store.queue_key_counts({(CORNE, KEY_A, 0): count})
+        _flush_on(store, monkeypatch, now - days_ago * 86400)
+
+    totals = {w: store.get_key_heatmap(w)["total"]
+              for w in ("today", "week", "month", "all")}
+    assert totals == {"today": 1, "week": 11, "month": 111, "all": 1111}
+    assert store.get_key_heatmap("banana")["window"] == "today"
+
+    # An aggregate, like daily_rollup: the raw-row retention sweep keeps it.
+    store.prune_old_data(retention_days=1)
+    assert store.get_key_heatmap("all")["total"] == 1111
+    store.close()
+
+
+def test_key_counts_alone_are_pending_but_change_no_stats(tmp_path):
+    """The daemon pushes stats whenever flush() reports True; key counts
+    arrive every two seconds of typing and change nothing get_stats shows."""
+    store = make_storage(tmp_path)
+    store.queue_key_counts({(CORNE, KEY_A, 0): 1})
+    assert store.has_pending() is True
+    assert store.flush() is False
+    assert store.has_pending() is False
+    assert store.get_key_heatmap("today")["total"] == 1
+    store.queue_key_counts({(CORNE, KEY_A, 0): 1})
+    store.queue_nav_event("keyboard", time.time())
+    assert store.flush() is True
+    store.close()

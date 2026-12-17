@@ -1,8 +1,10 @@
 """SQLite storage for the Omarchy Adoption Tracker daemon.
 
 Not an Omarchy-documented convention -- our own schema. Only ever stores
-derived aggregates (WPM values, event-type counts, timestamps); raw keycodes
-or content are never written here.
+derived aggregates: WPM values, event-type counts and their timestamps, and a
+per-day count of presses per (keyboard, key code, modifiers held). No key
+event, key timestamp, ordering, sequence or typed content is written here, so
+what was typed cannot be reconstructed from the database.
 """
 
 from __future__ import annotations
@@ -75,6 +77,16 @@ CREATE TABLE IF NOT EXISTS app_launch_events (
 );
 CREATE INDEX IF NOT EXISTS idx_app_launch_events_occurred_at ON app_launch_events(occurred_at);
 
+-- Per-key press histogram. An aggregate like daily_rollup: never pruned.
+CREATE TABLE IF NOT EXISTS key_counts (
+    day TEXT NOT NULL,
+    device TEXT NOT NULL,
+    code INTEGER NOT NULL,
+    mods INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (day, device, code, mods)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -105,6 +117,12 @@ class _PendingWrites:
     nav_events: list = field(default_factory=list)
     cheatsheet_invocations: list = field(default_factory=list)
     app_launch_events: list = field(default_factory=list)
+    key_counts: dict = field(default_factory=dict)
+
+    def stats_rows(self) -> bool:
+        """Whether anything get_stats reads is queued."""
+        return bool(self.typing_bursts or self.nav_events
+                    or self.cheatsheet_invocations or self.app_launch_events)
 
 
 class Storage:
@@ -232,25 +250,41 @@ class Storage:
         with self._pending_lock:
             self._pending.app_launch_events.append((method, occurred_at))
 
+    def queue_key_counts(self, counts: dict[tuple[str, int, int], int]) -> None:
+        """Merges a KeyCounter.drain() into the pending batch."""
+        with self._pending_lock:
+            pending = self._pending.key_counts
+            for key, count in counts.items():
+                pending[key] = pending.get(key, 0) + count
+
     def has_pending(self) -> bool:
         with self._pending_lock:
-            p = self._pending
-            return bool(p.typing_bursts or p.nav_events
-                        or p.cheatsheet_invocations or p.app_launch_events)
+            return self._pending.stats_rows() or bool(self._pending.key_counts)
 
     def flush(self) -> bool:
         """Writes all queued rows in one transaction, refreshing daily_rollup
-        for every day touched. Returns True if anything was written."""
+        for every day touched. Key counts land on the local day of the flush.
+
+        Returns True if anything get_stats reads was written. Key counts alone
+        return False: the daemon pushes fresh stats on True, and a push every
+        two seconds of typing would change nothing the widget shows."""
         self._require_open()
         with self._pending_lock:
             pending, self._pending = self._pending, _PendingWrites()
-        if not (pending.typing_bursts or pending.nav_events
-                or pending.cheatsheet_invocations or pending.app_launch_events):
+        if not (pending.stats_rows() or pending.key_counts):
             return False
 
         touched_days: set[str] = set()
         self._conn.execute("BEGIN")
         try:
+            today = _day_key(time.time())
+            self._conn.executemany(
+                "INSERT INTO key_counts(day, device, code, mods, count) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(day, device, code, mods) "
+                "DO UPDATE SET count = count + excluded.count",
+                [(today, device, code, mods, count)
+                 for (device, code, mods), count in pending.key_counts.items()])
+
             for burst in pending.typing_bursts:
                 self._conn.execute(
                     "INSERT INTO typing_bursts(ended_at, duration_ms, "
@@ -283,7 +317,7 @@ class Storage:
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
-        return True
+        return pending.stats_rows()
 
     def _recompute_rollup(self, day: str) -> None:
         start, end = _day_bounds(day)
@@ -392,6 +426,30 @@ class Storage:
                 round(100 * app_launch_keybind / applaunch_denom, 1) if applaunch_denom else None,
         }
 
+    def get_key_heatmap(self, window: str, device: str | None = None) -> dict:
+        """Key presses per (code, mods) over a stats window, most pressed
+        first, for every keyboard or only `device`. `devices` always lists
+        every keyboard seen in the window, so a client can offer the filter."""
+        self._require_open()
+        window = window if window in ("today", "week", "month", "all") else "today"
+        if window == "all":
+            where, params = "1", []
+        else:
+            days = self._window_days(window)
+            where, params = f"day IN ({','.join('?' for _ in days)})", days
+
+        devices = [{"name": name, "count": count} for name, count in self._conn.execute(
+            f"SELECT device, SUM(count) FROM key_counts WHERE {where} "
+            f"GROUP BY device ORDER BY 2 DESC, device", params)]
+        if device is not None:
+            where, params = f"{where} AND device = ?", [*params, device]
+        keys = [{"code": code, "mods": mods, "count": count}
+                for code, mods, count in self._conn.execute(
+                    f"SELECT code, mods, SUM(count) FROM key_counts WHERE {where} "
+                    f"GROUP BY code, mods ORDER BY 3 DESC, code, mods", params)]
+        return {"window": window, "device": device, "devices": devices,
+                "total": sum(key["count"] for key in keys), "keys": keys}
+
     def get_daily_history(self, days: int = 14) -> dict:
         """Per-day trend series for the trailing `days` calendar days
         (including today), oldest first. Read-only projection over
@@ -440,8 +498,8 @@ class Storage:
     def prune_old_data(self, retention_days: int | None = None,
                        vacuum_threshold: int = VACUUM_ROW_THRESHOLD) -> int:
         """Deletes raw per-event rows older than the retention window and
-        returns how many rows went. The daily_rollup aggregate is never
-        pruned, so long-term trends survive.
+        returns how many rows went. The daily_rollup and key_counts aggregates
+        are never pruned, so long-term trends survive.
 
         VACUUM is skipped unless a meaningful number of rows was freed: it
         rewrites the whole database file and blocks every other query for as
