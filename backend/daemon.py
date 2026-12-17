@@ -23,6 +23,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -44,9 +45,9 @@ from protocol import (
     parse_request,
     response,
 )
-from storage import Storage, StorageClosed
+from storage import Batch, Storage, StorageClosed, day_key
 
-DAEMON_VERSION = "0.3.0"
+DAEMON_VERSION = "0.4.0"
 SLUG = "omarchy-adoption-tracker"
 
 FLUSH_INTERVAL_S = 2.0
@@ -55,10 +56,6 @@ FLUSH_INTERVAL_S = 2.0
 # reported nothing. Spans ~45 s, which covers a cold boot without hammering
 # hyprctl.
 BIND_RETRY_DELAYS_S = (1.0, 3.0, 10.0, 30.0)
-
-# How often the retention sweep is *considered*. Storage.prune_if_due() is
-# the real gate -- it runs at most once per local day.
-PRUNE_CHECK_INTERVAL_S = 3600.0
 
 # Ceiling on any single wait during shutdown, well inside the unit's
 # TimeoutStopSec, so storage always gets its final flush.
@@ -98,19 +95,26 @@ class Daemon:
         self.storage = Storage(db_path or default_db_path())
         self.audit = AuditLog(self.storage.logging_enabled())
         self.nav = NavAttribution()
+        self.batch = Batch()
         self.evdev_source = EvdevSource(self.handle_event, self.audit)
         self.hypr_client = HyprSocketClient(self.handle_event)
         self.clients: dict[asyncio.StreamWriter, Client] = {}
         self._client_tasks: set[asyncio.Task] = set()
         self._binds_task: asyncio.Task | None = None
-        self._db_lock = asyncio.Lock()
+        self._db_lock = threading.Lock()
         self._stopping = False
 
     async def _db(self, fn: Callable, *args):
-        """Runs one Storage call on a worker thread, serialized by a lock, so
-        sqlite stays single-user (why Storage can use check_same_thread=False)."""
-        async with self._db_lock:
-            return await asyncio.to_thread(fn, *args)
+        """Runs one Storage call on a worker thread, so a slow query never
+        stalls the event loop."""
+        return await asyncio.to_thread(self._serialized, fn, *args)
+
+    def _serialized(self, fn: Callable, *args):
+        """One Storage call at a time (why Storage can use
+        check_same_thread=False). The lock is taken on the thread that runs
+        the query, so a cancelled request still holds it until sqlite is done."""
+        with self._db_lock:
+            return fn(*args)
 
     # -------------------------------------------------------------- events
 
@@ -121,19 +125,17 @@ class Daemon:
         self.nav.observe(event)
         self._count(self.nav.drain(getattr(event, "at", time.monotonic())))
 
-    def _count(self, outcomes: list[str]) -> None:
-        for outcome in outcomes:
-            if outcome.startswith("nav_") and outcome != "nav_unattributed":
-                self.storage.queue_nav_event(outcome[4:], time.time())
-            elif outcome.startswith("launch_"):
-                self.storage.queue_app_launch_event(outcome[7:], time.time())
+    def _count(self, metrics: list[str]) -> None:
+        today = day_key(time.time())
+        for metric in metrics:
+            self.batch.count(metric, today)
 
     def _on_bind(self, event: BindPressed) -> None:
         if BindKind.CHEATSHEET in event.kinds:
-            self.storage.queue_cheatsheet_invocation(time.time())
+            self._count(["cheatsheet"])
 
     def _on_burst(self, event: BurstClosed) -> None:
-        self.storage.queue_typing_burst(event.burst)
+        self.batch.add_burst(event.burst)
 
     def _on_config_reloaded(self, event: ConfigReloaded) -> None:
         if self._binds_task is not None:
@@ -167,15 +169,19 @@ class Daemon:
 
     # --------------------------------------------------------------- flush
 
+    def _take_batch(self, now: float) -> Batch:
+        """Everything counted so far, settled as of `now`; a new batch starts."""
+        self._count(self.nav.drain(now))
+        self.batch.add_key_counts(day_key(time.time()), self.evdev_source.drain_key_counts())
+        batch, self.batch = self.batch, Batch()
+        return batch
+
     async def flush(self) -> None:
         """Writes what accumulated since the last flush and pushes fresh
         stats to every client if anything they show changed."""
         self.evdev_source.check_idle()
-        self._count(self.nav.drain(time.monotonic()))
-        self.storage.queue_key_counts(self.evdev_source.drain_key_counts())
-        if not self.storage.has_pending():
-            return
-        if await self._db(self.storage.flush):
+        batch = self._take_batch(time.monotonic())
+        if batch and await self._db(self.storage.write, batch):
             await self.push_stats()
 
     async def _flush_loop(self) -> None:
@@ -187,19 +193,6 @@ class Daemon:
                 return
             except Exception:
                 log.exception("flush failed; dropping this batch")
-
-    async def _prune_loop(self) -> None:
-        while not self._stopping:
-            try:
-                removed = await self._db(self.storage.prune_if_due)
-            except StorageClosed:
-                return
-            except Exception:
-                log.exception("retention sweep failed")
-            else:
-                if removed:
-                    log.info("retention sweep removed %d raw rows", removed)
-            await asyncio.sleep(PRUNE_CHECK_INTERVAL_S)
 
     async def push_stats(self) -> None:
         """Sends each client the stats for its own window, one query per
@@ -216,7 +209,7 @@ class Daemon:
                 await self._write(client.writer, payloads[client.window])
 
     async def _stats(self, window: str) -> dict:
-        stats = await self._db(self.storage.get_stats, window)
+        stats = await self._db(self.storage.stats, window)
         stats["logging_enabled"] = self.audit.enabled
         stats["input_health"] = self.evdev_source.health()
         return stats
@@ -287,7 +280,6 @@ class Daemon:
             asyncio.create_task(self.evdev_source.run(), name="evdev"),
             asyncio.create_task(self.hypr_client.run(), name="hypr"),
             asyncio.create_task(self._flush_loop(), name="flush"),
-            asyncio.create_task(self._prune_loop(), name="prune"),
             asyncio.create_task(self._report_input_access(), name="input-check"),
         ]
         try:
@@ -337,13 +329,13 @@ class Daemon:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-        # 4. Only now drain into storage and close it.
+        # 4. Only now drain into storage and close it. A cancelled request's
+        #    query may still be running on its thread; the lock waits for it.
         self.evdev_source.flush_typing()
-        self._count(self.nav.drain(float("inf")))
-        self.storage.queue_key_counts(self.evdev_source.drain_key_counts())
+        batch = self._take_batch(float("inf"))
         with contextlib.suppress(Exception):
-            self.storage.flush()
-        self.storage.close()
+            self._serialized(self.storage.write, batch)
+        self._serialized(self.storage.close)
 
         with contextlib.suppress(OSError):
             os.remove(sock_path)
@@ -365,16 +357,16 @@ async def _cmd_stats(daemon: Daemon, client: Client, window: str) -> dict:
 
 
 async def _cmd_records(daemon: Daemon, client: Client) -> dict:
-    return await daemon._db(daemon.storage.get_records)
+    return await daemon._db(daemon.storage.records)
 
 
 async def _cmd_history(daemon: Daemon, client: Client, days: int) -> dict:
-    return await daemon._db(daemon.storage.get_daily_history, days)
+    return await daemon._db(daemon.storage.history, days)
 
 
 async def _cmd_key_heatmap(daemon: Daemon, client: Client, window: str,
                            device: str | None) -> dict:
-    heatmap = await daemon._db(daemon.storage.get_key_heatmap, window, device)
+    heatmap = await daemon._db(daemon.storage.key_heatmap, window, device)
     for key in heatmap["keys"]:
         key["name"] = key_name(key["code"])
     # A keyboard plugged in but not yet typed on is still a filter to offer.

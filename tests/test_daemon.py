@@ -2,13 +2,23 @@
 
 import asyncio
 import json
+import time
 
 import daemon as mod
 import pytest
 from evdev_reader import DeviceInfo
-from events import BindPressed, ConfigReloaded, FocusChanged, PointerMoved, WindowOpened
+from events import (
+    BindPressed,
+    BurstClosed,
+    ConfigReloaded,
+    FocusChanged,
+    PointerMoved,
+    WindowOpened,
+)
 from keybinds import BindKind
 from protocol import parse_line
+from storage import Batch, day_key
+from wpm import TypingBurst
 
 NAV = frozenset({BindKind.NAV})
 
@@ -48,7 +58,7 @@ def connect(tracker) -> mod.Client:
 
 def request(tracker, command, client=None, **params):
     client = client or mod.Client(FakeWriter())
-    message = {"v": 1, "id": 1, "command": command, **params}
+    message = {"v": 2, "id": 1, "command": command, **params}
     return asyncio.run(tracker.handle_request(message, client))
 
 
@@ -89,7 +99,7 @@ def test_set_mouse_weight_rejects_bad_values(tracker, value):
 def test_a_handler_bug_costs_one_request(tracker, monkeypatch):
     def boom(window):
         raise ValueError("bug")
-    monkeypatch.setattr(tracker.storage, "get_stats", boom)
+    monkeypatch.setattr(tracker.storage, "stats", boom)
     reply = request(tracker, "stats")
     assert reply["error"]["code"] == "internal_error"
     assert result(tracker, "hello")["protocol"] == mod.PROTOCOL_VERSION
@@ -97,11 +107,15 @@ def test_a_handler_bug_costs_one_request(tracker, monkeypatch):
 
 # ------------------------------------------------------------- key heatmap
 
+def seed_keys(tracker, counts):
+    batch = Batch()
+    batch.add_key_counts(day_key(time.time()), counts)
+    tracker.storage.write(batch)
+
+
 def test_key_heatmap_names_keys_and_carries_the_modifier_table(tracker):
-    tracker.storage.queue_key_counts({("DH747 W Corne", 16, 8): 4,
-                                      ("DH747 W Corne", 30, 0): 2,
-                                      ("Laptop", 30, 1): 1})
-    tracker.storage.flush()
+    seed_keys(tracker, {("DH747 W Corne", 16, 8): 4, ("DH747 W Corne", 30, 0): 2,
+                        ("Laptop", 30, 1): 1})
 
     heatmap = result(tracker, "key_heatmap", window="week")
     assert heatmap["window"] == "week"
@@ -119,8 +133,7 @@ def test_key_heatmap_names_keys_and_carries_the_modifier_table(tracker):
 
 
 def test_key_heatmap_lists_plugged_in_keyboards_not_yet_typed_on(tracker):
-    tracker.storage.queue_key_counts({("Keychron K3 Pro Keyboard", 30, 0): 3})
-    tracker.storage.flush()
+    seed_keys(tracker, {("Keychron K3 Pro Keyboard", 30, 0): 3})
     tracker.evdev_source.attach("/dev/input/event5", DeviceInfo("Keychron K3 Pro Keyboard", True))
     tracker.evdev_source.attach("/dev/input/event9", DeviceInfo("DH747 W Corne", True))
     tracker.evdev_source.attach("/dev/input/event2", DeviceInfo("Power Button", False))
@@ -197,15 +210,16 @@ def test_stats_reports_input_health(tracker):
 
 def test_a_bind_caused_focus_change_is_stored_as_keyboard_navigation(tracker):
     client = connect(tracker)
-    tracker.handle_event(BindPressed(10.0, NAV))
-    tracker.handle_event(FocusChanged(10.01))
-    tracker.handle_event(PointerMoved(20.0))
-    tracker.handle_event(FocusChanged(20.1))
-    tracker.handle_event(FocusChanged(30.0))   # no cause: not counted yet
+    t = time.monotonic() - 60   # events read a minute ago, settled by now
+    tracker.handle_event(BindPressed(t, NAV))
+    tracker.handle_event(FocusChanged(t + 0.01))
+    tracker.handle_event(PointerMoved(t + 10))
+    tracker.handle_event(FocusChanged(t + 10.1))
+    tracker.handle_event(FocusChanged(t + 20))   # no cause
     asyncio.run(tracker.flush())
 
-    stats = client.writer.pushed()[-1]
-    assert (stats["nav_keyboard"], stats["nav_mouse"]) == (1, 1)
+    nav = client.writer.pushed()[-1]["nav"]
+    assert (nav["keyboard"], nav["mouse"], nav["unattributed"]) == (1, 1, 1)
 
 
 def test_a_launch_bind_that_opens_a_window_is_a_keybind_launch(tracker):
@@ -214,14 +228,21 @@ def test_a_launch_bind_that_opens_a_window_is_a_keybind_launch(tracker):
     tracker.handle_event(FocusChanged(5.5))
     asyncio.run(tracker.flush())
     stats = result(tracker, "stats")
-    assert (stats["app_launch_keybind"], stats["app_launch_panel"], stats["nav_keyboard"]) \
-        == (1, 0, 0)
+    assert (stats["launch"]["keybind"], stats["launch"]["panel"]) == (1, 0)
+    assert stats["nav"]["keyboard"] == 0
+
+
+def test_a_closed_typing_burst_is_counted(tracker):
+    tracker.handle_event(BurstClosed(TypingBurst(time.time(), 10000, 51)))
+    asyncio.run(tracker.flush())
+    typing = result(tracker, "stats")["typing"]
+    assert (typing["bursts"], typing["wpm_avg"], typing["wpm_last"]) == (1, 60.0, 60.0)
 
 
 def test_the_cheatsheet_bind_is_counted(tracker):
     tracker.handle_event(BindPressed(1.0, frozenset({BindKind.NAV, BindKind.CHEATSHEET})))
     asyncio.run(tracker.flush())
-    assert result(tracker, "stats")["cheatsheet_count"] == 1
+    assert result(tracker, "stats")["cheatsheet"]["count"] == 1
 
 
 # -------------------------------------------------------------------- binds

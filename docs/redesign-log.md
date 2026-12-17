@@ -56,6 +56,29 @@ bind-driven changes as keyboard. `socket2_live.log` has no inputs, so every
 episode in it is unattributed; 32 of its old 46 were retitles or window
 open/close.
 
+## Migration on a copy of the live database
+
+Run 2026-12-17 on a copy of `tracker.db` (the original opened read-only), with the
+v2 `Storage`:
+
+| | v1 | v2 |
+|---|---|---|
+| Tables | 5 raw/rollup tables + `key_counts` | `daily_counts` (684 rows), `key_counts` (119, unchanged) |
+| File size | 2,240,512 B | 57,344 B |
+| Bursts / keystrokes, all time | 22,080 / 875,995 (rollup) | 22,080 / 875,995 |
+| WPM all time | 55.7 (mean of 14,848 bursts) | 53.5 (keystroke-weighted, timed bursts only) |
+| Fastest burst | 174.7 (13 keys in 893 ms) | 100.3 on 2026-11-25 (≥ 50 keys) |
+| Nav keyboard / mouse | 22,613 / 28,892, shown | kept as `v1_nav_*`, not read |
+| Launch keybind / panel | 520 / 424, shown | kept as `v1_launch_*`, not read |
+| Cheatsheet | 42 | 42 |
+
+Raw bursts covered 2026-09-18 onward; for the 23 days before that, retention had
+already deleted them, so those days keep their burst and keystroke counts but have
+no typing time and no WPM. Old navigation and launch counts are stored under a
+`v1_` prefix rather than filtered by date, so the counts made earlier on the
+migration day stay out of `since`'s first day. Opening the migrated copy again ran
+no step.
+
 ## Units landed
 
 | Unit | Commit | Check |
@@ -65,3 +88,4 @@ open/close.
 | 2a Stale Hyprland signature, no `os.environ` writes | d0c76de | failing tests first; pytest, ruff, smoke |
 | 2b One parameter table (`enabled: "false"` no longer enables logging) | 8bbdbe2 | failing test first; pytest, ruff, smoke |
 | 2c One `ModifierState`, released on unplug and `SYN_DROPPED` | 4a093e3 | failing tests first; pytest, ruff, smoke |
+| 3 Nav model C, `BindMatcher`, one event sink, `AuditLog`, `scan_inputs` | 692130b | replay flipped (table above); pytest, ruff, smoke |

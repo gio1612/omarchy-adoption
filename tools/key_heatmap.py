@@ -28,7 +28,7 @@ def default_socket() -> str:
 
 
 def request_heatmap(sock_path: str, window: str, device: str | None) -> dict:
-    request = {"v": 1, "id": 1, "command": "key_heatmap", "window": window}
+    request = {"v": 2, "id": 1, "command": "key_heatmap", "window": window}
     if device is not None:
         request["device"] = device
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:

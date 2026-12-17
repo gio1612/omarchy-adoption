@@ -1,10 +1,10 @@
 from evdev import ecodes as e
-from wpm import TypingTracker, compute_wpm
+from wpm import TypingBurst, TypingTracker
 
 
-def test_compute_wpm_basic():
-    # 25 keystrokes in 10 seconds => 5 words in 10s => 30 wpm
-    assert abs(compute_wpm(25, 10000) - 30.0) < 0.01
+def test_a_bursts_clock_starts_at_its_first_keystroke():
+    # 26 keystrokes over 10 s type 25 characters after the first: 5 words, 30 WPM.
+    assert TypingBurst(0.0, 10000, 26).wpm == 30.0
 
 
 def test_burst_closes_on_idle_gap():

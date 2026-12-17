@@ -1,9 +1,8 @@
-"""Typing-speed classification and burst segmentation.
+"""Typing bursts: runs of typing keys with no pause over IDLE_GAP_MS.
 
-Classifies raw evdev keydowns into typing bursts and computes WPM. Only ever
-returns/persists derived aggregates (duration, keystroke count, WPM) -- never
-which keys were pressed. Raw key codes are consulted transiently, in memory,
-purely to classify the event, then discarded.
+A burst is reported as its end time, duration and keystroke count, never as
+the keys in it. Key codes are consulted in memory to classify a press, then
+dropped.
 """
 
 from __future__ import annotations
@@ -11,11 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from evdev import ecodes as e
+from metrics import typing_wpm
 
 IDLE_GAP_MS = 2000
 MIN_KEYSTROKES = 5
 MIN_DURATION_MS = 300
-CHARS_PER_WORD = 5
 
 _LETTERS = frozenset(getattr(e, f"KEY_{c}") for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _DIGITS_ROW = frozenset(getattr(e, f"KEY_{d}") for d in "0123456789")
@@ -29,17 +28,17 @@ TYPING_KEYS = frozenset(_LETTERS | _DIGITS_ROW | _KEYPAD_DIGITS | {
 })
 
 
-@dataclass
+@dataclass(frozen=True)
 class TypingBurst:
     ended_at: float  # unix epoch seconds (wall clock)
     duration_ms: int
     keystroke_count: int
-    wpm: float
 
-
-def compute_wpm(keystroke_count: int, duration_ms: int) -> float:
-    duration_min = max(duration_ms, 500) / 60000
-    return (keystroke_count / CHARS_PER_WORD) / duration_min
+    @property
+    def wpm(self) -> float | None:
+        """The first keystroke starts the clock, so n keys type n - 1
+        characters in the burst's duration."""
+        return typing_wpm(self.keystroke_count - 1, self.duration_ms)
 
 
 class TypingTracker:
@@ -95,9 +94,4 @@ class TypingTracker:
         duration_ms = max(0, int((last - start) * 1000))
         if count < self._min_keystrokes or duration_ms < self._min_duration_ms:
             return None
-        return TypingBurst(
-            ended_at=wall_ts,
-            duration_ms=duration_ms,
-            keystroke_count=count,
-            wpm=round(compute_wpm(count, duration_ms), 1),
-        )
+        return TypingBurst(ended_at=wall_ts, duration_ms=duration_ms, keystroke_count=count)

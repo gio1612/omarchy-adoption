@@ -54,7 +54,7 @@ class Client:
 
     async def request(self, command: str, **fields):
         self._id += 1
-        payload = {"v": 1, "id": self._id, "command": command}
+        payload = {"v": 2, "id": self._id, "command": command}
         payload.update(fields)
         self.writer.write((json.dumps(payload) + "\n").encode())
         await self.writer.drain()
@@ -99,10 +99,13 @@ async def main() -> int:
         check(reply["result"]["daemon_version"] == mod.DAEMON_VERSION,
               f"hello reports version {mod.DAEMON_VERSION}")
 
+        check(reply["v"] == 2 and reply["result"]["protocol"] == 2, "protocol version 2")
+
         for window in ("today", "week", "month", "all"):
             reply = await client.request("stats", window=window)
-            check(reply["ok"] is True and reply["result"]["window"] == window,
-                  f"stats window={window}")
+            check(reply["ok"] is True and reply["result"]["window"] == window
+                  and {"since", "nav", "launch", "cheatsheet", "typing"} <= set(reply["result"]),
+                  f"stats window={window} in the v2 shape")
 
         reply = await client.request("records")
         check(reply["ok"] is True, "records succeeds on an empty database")
@@ -115,11 +118,15 @@ async def main() -> int:
         check(reply["ok"] is True and "lines" in reply["result"], "get_log succeeds")
 
         # Fake keyboards, so whatever real keys reach this daemon cannot clash.
-        tracker.storage.queue_key_counts({("Smoke Corne", 16, 8): 3})
-        await tracker._db(tracker.storage.flush)
+        from evdev_reader import DeviceInfo
+        source = tracker.evdev_source
+        source.attach("/dev/input/smoke0", DeviceInfo("Smoke Corne", True))
+        for _ in range(3):
+            source.feed("/dev/input/smoke0", _KeyDown(16))
+        await tracker.flush()
         reply = await client.request("key_heatmap", window="all", device="Smoke Corne")
         check(reply["ok"] is True and reply["result"]["keys"]
-              == [{"code": 16, "mods": 8, "count": 3, "name": "KEY_Q"}],
+              == [{"code": 16, "mods": 0, "count": 3, "name": "KEY_Q"}],
               "key_heatmap returns named per-key counts")
 
         export = await asyncio.create_subprocess_exec(
@@ -128,7 +135,7 @@ async def main() -> int:
             stdout=asyncio.subprocess.PIPE)
         csv_out, _ = await asyncio.wait_for(export.communicate(), 10)
         check(export.returncode == 0
-              and csv_out.decode().split() == ["name,code,mods,count", "KEY_Q,16,8,3"],
+              and csv_out.decode().split() == ["name,code,mods,count", "KEY_Q,16,0,3"],
               "tools/key_heatmap.py exports CSV over the real socket")
 
         reply = await client.request("set_mouse_weight", value=2.5)
@@ -150,8 +157,6 @@ async def main() -> int:
 
         print("shutdown:")
         # Presses not yet flushed must still reach the database.
-        from evdev_reader import DeviceInfo
-        source = tracker.evdev_source
         source.attach("/dev/input/smoke", DeviceInfo("Smoke Laptop", True))
         source.feed("/dev/input/smoke", _KeyDown(30))
 
@@ -174,7 +179,7 @@ async def main() -> int:
 
         from storage import Storage
         reopened = Storage(mod.default_db_path())
-        laptop = reopened.get_key_heatmap("all", "Smoke Laptop")
+        laptop = reopened.key_heatmap("all", "Smoke Laptop")
         reopened.close()
         check(laptop["total"] == 1, "key counts pending at SIGTERM were flushed")
 
@@ -185,7 +190,7 @@ async def main() -> int:
         from storage import StorageClosed
         tracker.storage.close()
         try:
-            tracker.storage.get_records()
+            tracker.storage.records()
             check(False, "late request after close raises StorageClosed")
         except StorageClosed:
             check(True, "late request after close raises StorageClosed")
