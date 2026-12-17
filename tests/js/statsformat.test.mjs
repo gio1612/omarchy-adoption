@@ -56,7 +56,8 @@ test("statsView formats the headline numbers of a week", () => {
 
 test("statsView names switches and the unattributed count", () => {
   const v = Fmt.statsView(weekStats)
-  assert.equal(v.nav.caption, "412 keyboard · 96 mouse switches · 7 unattributed")
+  assert.equal(v.nav.caption,
+               "412 keyboard · 96 mouse switches\n7 unattributed, not in the share")
   assert.equal(v.launch.caption, "41 keybind · 9 panel launches")
   assert.equal(v.typing.caption, "120 bursts · last burst 61 WPM")
 })
@@ -97,7 +98,7 @@ test("statsView uses the injected number formatter", () => {
   const comma = (value, decimals) =>
     (decimals === undefined ? String(value) : Number(value).toFixed(decimals)).replace(".", ",")
   const v = Fmt.statsView({ ...weekStats, mouse_weight: 1.5 }, comma)
-  assert.match(v.nav.caption, /mouse ×1,5$/)
+  assert.match(v.nav.caption, /mouse ×1,5\n/)
 })
 
 test("panelStatus ranks offline, blocked, empty, ready", () => {

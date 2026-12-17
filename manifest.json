@@ -23,8 +23,11 @@
     "schema": [
       {
         "key": "window",
-        "type": "string",
-        "label": "Display window (Today / This week / This month / All-time)"
+        "type": "enum",
+        "label": "Window",
+        "options": ["Today", "Week", "Month", "All"],
+        "defaultValue": "Today",
+        "description": "Period the bar and the panel show: today, the last 7 days, the last 30 days, or all time."
       }
     ]
   },

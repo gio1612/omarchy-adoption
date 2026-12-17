@@ -29,12 +29,6 @@ Column {
 
   spacing: Style.spacing.lg
 
-  PanelSectionHeader {
-    text: "DEBUG AUDIT"
-    foreground: root.foreground
-    fontFamily: root.fontFamily
-  }
-
   Row {
     width: parent.width
     spacing: Style.spacing.lg
@@ -50,7 +44,7 @@ Column {
     Text {
       anchors.verticalCenter: parent.verticalCenter
       textFormat: Text.PlainText
-      text: root.loggingEnabled ? "Logging ON" : "Logging OFF"
+      text: root.loggingEnabled ? "Audit log on" : "Audit log off"
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -67,7 +61,7 @@ Column {
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
       text: "Input activity is being classified in memory (never written to disk). "
-            + "Clicks, wheel ticks and two-finger trackpad scrolls appear here."
+            + "Each classification appears here as a label, with no key codes or positions."
       color: Qt.darker(root.foreground, 1.5)
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption

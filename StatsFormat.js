@@ -139,11 +139,11 @@ function _count(value) {
 function _navCaption(nav, mouseWeight, num) {
   var k = _count(nav.keyboard), m = _count(nav.mouse), u = _count(nav.unattributed)
   if (k + m + u === 0) return "No window switches yet"
-  var caption = num(k) + " keyboard · " + num(m) + " mouse switches · " + num(u) + " unattributed"
+  var caption = num(k) + " keyboard · " + num(m) + " mouse switches"
   if (_isNum(mouseWeight) && Number(mouseWeight) !== 1) {
     caption += " · mouse ×" + num(Number(mouseWeight), 1)
   }
-  return caption
+  return caption + "\n" + num(u) + " unattributed, not in the share"
 }
 
 function _launchCaption(launch, num) {
