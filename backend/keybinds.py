@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import re
 
 from evdev import ecodes as e
@@ -122,8 +123,10 @@ HYPRCTL_TIMEOUT_S = 5.0
 
 
 async def fetch_keybind_allowlists(
+        signature: str | None = None,
         timeout_s: float = HYPRCTL_TIMEOUT_S) -> dict[str, set[tuple[int, str]]]:
-    """Runs `hyprctl binds -j` once and returns all four live allowlists
+    """Runs `hyprctl binds -j` against the Hyprland instance `signature`
+    (default: the environment's) and returns all four live allowlists
     (nav / app-launch / panel-launch / cheatsheet), each a set of
     (modmask, KEY) pairs. Raises OSError if hyprctl is missing or fails, or
     asyncio.TimeoutError if it does not answer in time.
@@ -135,8 +138,11 @@ async def fetch_keybind_allowlists(
     would install as the live allowlist, and keyboard-nav attribution would
     silently die until the next config reload. So the exit code and the JSON
     shape are both checked, and anything unexpected is raised."""
+    env = dict(os.environ)
+    if signature:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = signature
     proc = await asyncio.create_subprocess_exec(
-        "hyprctl", "binds", "-j",
+        "hyprctl", "binds", "-j", env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout_s)

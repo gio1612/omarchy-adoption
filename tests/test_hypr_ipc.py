@@ -60,6 +60,37 @@ def test_socket2_path_returns_none_for_missing_sig(tmp_path, monkeypatch):
     assert socket2_path(runtime_dir=str(tmp_path), signature="ghost") is None
 
 
+def test_socket2_path_rediscovers_when_the_env_signature_is_stale(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "before_restart")
+    _make_sig(tmp_path, "after_restart")
+    result = socket2_path(runtime_dir=str(tmp_path))
+    assert result == os.path.join(str(tmp_path), "hypr", "after_restart", ".socket2.sock")
+
+
+def test_client_reports_the_instance_it_reached_without_touching_environ(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    sig_dir = _make_sig(tmp_path, "live", has_socket=False)
+    seen = []
+
+    async def scenario():
+        server = await asyncio.start_unix_server(
+            lambda r, w: None, path=os.path.join(sig_dir, ".socket2.sock"))
+
+        async def on_connected():
+            seen.append(client.signature)
+            client.stop()
+
+        client = HyprSocketClient(lambda: None, on_connected, lambda: None)
+        await asyncio.wait_for(client.run(), 5)
+        server.close()
+
+    asyncio.run(scenario())
+    assert seen == ["live"]
+    assert "HYPRLAND_INSTANCE_SIGNATURE" not in os.environ
+
+
 class FakeReader:
     """Minimal stand-in for asyncio.StreamReader.readline() driving
     HyprSocketClient._read_loop with canned lines, then EOF."""

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 
 import keybinds
 import pytest
@@ -312,6 +313,19 @@ def test_fetch_parses_a_good_answer(monkeypatch):
     allow = asyncio.run(keybinds.fetch_keybind_allowlists())
     assert allow["nav"] == {(64, "LEFT")}
     assert allow["app_launch"] == {(64, "RETURN")}
+
+
+def test_fetch_targets_the_given_hyprland_instance(monkeypatch):
+    seen = {}
+
+    async def fake_exec(*args, **kwargs):
+        seen.update(kwargs.get("env") or {})
+        return _FakeProc(b"[]")
+    monkeypatch.setattr(keybinds.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "stale")
+    asyncio.run(keybinds.fetch_keybind_allowlists(signature="live"))
+    assert seen["HYPRLAND_INSTANCE_SIGNATURE"] == "live"
+    assert os.environ["HYPRLAND_INSTANCE_SIGNATURE"] == "stale"
 
 
 def test_fetch_accepts_a_genuinely_empty_bind_list(monkeypatch):

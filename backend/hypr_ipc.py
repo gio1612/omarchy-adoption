@@ -45,14 +45,17 @@ def _newest_live_signature(runtime_dir: str) -> str | None:
 
 def socket2_path(runtime_dir: str | None = None,
                   signature: str | None = None) -> str | None:
+    """The named instance's event socket if it is live, else the newest live
+    instance's. The environment's signature goes stale when Hyprland
+    restarts under a running service."""
     runtime_dir = runtime_dir or os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-    signature = signature or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
-    if not signature:
-        signature = _newest_live_signature(runtime_dir)
-    if not signature:
-        return None
-    path = f"{runtime_dir}/hypr/{signature}/.socket2.sock"
-    return path if os.path.exists(path) else None
+    named = signature or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    for candidate in (named, _newest_live_signature(runtime_dir)):
+        if candidate:
+            path = f"{runtime_dir}/hypr/{candidate}/.socket2.sock"
+            if os.path.exists(path):
+                return path
+    return None
 
 
 async def _close_writer(writer: asyncio.StreamWriter | None) -> None:
@@ -77,6 +80,8 @@ class HyprSocketClient:
         self._on_config_reloaded = on_config_reloaded
         self._on_openwindow_event = on_openwindow_event
         self._stop = False
+        # The instance last connected to, for hyprctl calls to target.
+        self.signature: str | None = None
 
     def stop(self) -> None:
         self._stop = True
@@ -91,13 +96,7 @@ class HyprSocketClient:
             writer = None
             try:
                 reader, writer = await asyncio.open_unix_connection(path)
-                # When auto-started at login before Hyprland exports its env
-                # to systemd --user, this daemon won't have the signature.
-                # Now that we know it's live, set it so child processes
-                # (hyprctl binds -j for the allowlist) inherit it.
-                if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-                    sig = os.path.basename(os.path.dirname(path))
-                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+                self.signature = os.path.basename(os.path.dirname(path))
                 backoff = RECONNECT_MIN_S
                 await self._invoke_config_reloaded()
                 await self._read_loop(reader)

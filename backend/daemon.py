@@ -212,7 +212,7 @@ class Daemon:
     async def _try_refresh_allowlist(self) -> bool:
         """One attempt. Returns True only if a usable allowlist was installed."""
         try:
-            allowlists = await fetch_keybind_allowlists()
+            allowlists = await fetch_keybind_allowlists(self.hypr_client.signature)
         except (TimeoutError, OSError) as exc:
             log.warning("keybind allowlist refresh failed (%s); keeping the "
                         "previous %d bind(s)", exc, self.nav_matcher.bind_count)
