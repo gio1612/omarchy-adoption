@@ -22,6 +22,9 @@ Column {
   property string fontFamily: Style.font.family
   property int valueFontSize: Style.font.title
   property int barHeight: Style.space(14)
+  // Off while the panel is closed: stats arrive every couple of seconds of
+  // typing, and an animation nobody can see still runs frame by frame.
+  property bool animated: true
 
   readonly property bool hasValue: percent !== null && percent !== undefined
   readonly property real fraction: hasValue ? Math.max(0, Math.min(1, percent / 100)) : 0
@@ -89,7 +92,10 @@ Column {
       width: track.width * root.fraction
       height: track.height
       color: Color.accent
-      Behavior on width { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+      Behavior on width {
+        enabled: root.animated
+        NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic }
+      }
     }
   }
 

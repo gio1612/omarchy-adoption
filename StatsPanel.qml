@@ -98,14 +98,14 @@ Panel {
     bar: root.bar
     open: root.opened
     contentWidth: fittedContentWidth(Style.space(300))
-    contentHeight: fittedContentHeight(header.implicitHeight
-                                       + Style.spacing.lg
-                                       + contentColumn.implicitHeight)
-    focusTarget: keyCatcher
+    contentHeight: fittedContentHeight(keyboardPanel.loadedContentHeight)
+    focusTarget: keyboardPanel.loadedContent
 
-    PanelKeyCatcher {
-      id: keyCatcher
+    // Built the first time the panel opens rather than at shell startup on
+    // every monitor, and kept after that.
+    content: PanelKeyCatcher {
       anchors.fill: parent
+      implicitHeight: header.height + Style.spacing.lg + contentColumn.implicitHeight
       onCloseRequested: root.close()
 
       // 2.0 Header row (all states). Pinned outside the scroll area so the
@@ -364,6 +364,7 @@ Panel {
 
             SplitBar {
               width: parent.width
+              animated: root.opened
               percent: root.navKeyboardPct
               leadingLabel: "KBD " + Math.round(root.navKeyboardPct || 0) + "%"
               trailingLabel: Math.round(100 - (root.navKeyboardPct || 0)) + "% MOUSE"
@@ -376,6 +377,7 @@ Panel {
 
             TrendBars {
               width: parent.width
+              animated: root.opened
               bars: root.trendBars
               title: root.trendTitle
               oldestLabel: root.oldestDayLabel
@@ -418,6 +420,7 @@ Panel {
 
             SplitBar {
               width: parent.width
+              animated: root.opened
               percent: root.appLaunchKeybindPct
               leadingLabel: "Keybind " + Math.round(root.appLaunchKeybindPct || 0) + "%"
               trailingLabel: Math.round(100 - (root.appLaunchKeybindPct || 0)) + "% Panel"
@@ -468,18 +471,19 @@ Panel {
           }
         }
       }
-
-      // Tail the audit log while it is actually on screen. 2s rather than 1s,
-      // and gated on the panel being open, the section being visible, and
-      // logging being enabled -- this timer used to run at 1Hz and rebuild the
-      // whole log list on every tick.
-      Timer {
-        interval: 2000
-        running: root.opened && root.connectedToDaemon && root.loggingEnabled
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: root.refreshLog()
-      }
     }
+  }
+
+  // Tail the audit log while it is actually on screen. 2s rather than 1s,
+  // and gated on the panel being open, the section being visible, and
+  // logging being enabled -- this timer used to run at 1Hz and rebuild the
+  // whole log list on every tick. triggeredOnStart makes it the one place
+  // the log is fetched, on open and when logging is switched on.
+  Timer {
+    interval: 2000
+    running: root.opened && root.connectedToDaemon && root.loggingEnabled
+    repeat: true
+    triggeredOnStart: true
+    onTriggered: root.refreshLog()
   }
 }

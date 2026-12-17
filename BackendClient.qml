@@ -54,10 +54,6 @@ Item {
     return String(runtime || "/tmp") + "/omarchy-adoption-tracker/daemon.sock"
   }
 
-  signal statsReceived(var stats)
-  signal historyReceived(var history)
-  signal logReceived(var lines, int total)
-
   // ------------------------------------------------------------- requests
 
   function sendCommand(name, fields, callback) {
@@ -116,9 +112,7 @@ Item {
   function requestStats(windowArg) {
     var w = windowArg || root.window
     sendCommand("stats", { window: w }, function(ok, result) {
-      if (!ok || !result) return
-      root.lastStats = result
-      root.statsReceived(result)
+      if (ok && result) root.lastStats = result
     })
   }
 
@@ -130,9 +124,7 @@ Item {
 
   function requestHistory(days) {
     sendCommand("history", { days: days || 14 }, function(ok, result) {
-      if (!ok || !result) return
-      root.lastHistory = result
-      root.historyReceived(result)
+      if (ok && result) root.lastHistory = result
     })
   }
 
@@ -160,7 +152,6 @@ Item {
       // for a poll on an idle machine.
       if (!sameLines(root.lastLog, lines)) root.lastLog = lines
       root.lastLogTotal = Number(result.total || lines.length)
-      root.logReceived(lines, root.lastLogTotal)
     })
   }
 
@@ -172,6 +163,9 @@ Item {
 
   function withLoggingFlag(stats, enabled) {
     if (!stats || enabled === undefined || enabled === null) return stats
+    // A fresh object re-evaluates every binding on lastStats, and get_log is
+    // polled: only copy when the flag actually changed.
+    if (!!stats.logging_enabled === !!enabled) return stats
     var merged = ({})
     for (var key in stats) merged[key] = stats[key]
     merged.logging_enabled = enabled
@@ -190,10 +184,7 @@ Item {
     if (!message || typeof message !== "object") return
 
     if (message.type === "event") {
-      if (message.event === "stats_update" && message.state) {
-        root.lastStats = message.state
-        root.statsReceived(message.state)
-      }
+      if (message.event === "stats_update" && message.state) root.lastStats = message.state
       return
     }
     if (message.type !== "response") return

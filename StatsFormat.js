@@ -33,13 +33,6 @@ function formatCompactLabel(connected, hasData, wpmAvg, navKeyboardPct, inputBlo
   return navPart + " · " + wpm + "wpm"
 }
 
-function formatWindowLabel(windowKey) {
-  if (windowKey === "week") return "This week"
-  if (windowKey === "month") return "This month"
-  if (windowKey === "all") return "All-time"
-  return "Today"
-}
-
 function _shortDay(day) {
   if (!day) return ""
   var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",

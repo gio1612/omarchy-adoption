@@ -64,15 +64,12 @@ BarWidget {
 
   // Records and history only change on a day boundary and are only ever
   // shown in the panel, so they are fetched when it opens rather than kept
-  // live. The audit log is fetched here too so the section is populated the
-  // moment it appears, and then tailed by the panel's own timer.
+  // live. The audit log is the panel's own timer's job: it fires on start.
   onWindowKeyChanged: backend.requestStats(windowKey)
   onOpenedChanged: if (opened) {
     backend.requestRecords()
     backend.requestHistory(14)
-    if (root.loggingEnabled) backend.requestLog(root.auditLogLimit)
   }
-  onLoggingEnabledChanged: if (root.loggingEnabled) backend.requestLog(root.auditLogLimit)
 
   // Matches the daemon's own default `get_log` slice.
   readonly property int auditLogLimit: 120

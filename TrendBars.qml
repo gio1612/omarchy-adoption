@@ -18,6 +18,7 @@ Column {
   property color foreground: Color.foreground
   property string fontFamily: Style.font.family
   property int barHeight: Style.space(28)
+  property bool animated: true
 
   spacing: Style.spacing.sm
   visible: !!bars && bars.length > 0
@@ -85,7 +86,10 @@ Column {
           width: parent.width
           height: slot.height * (slot.modelData.kbFrac || 0)
           color: Color.accent
-          Behavior on height { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+          Behavior on height {
+            enabled: root.animated
+            NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+          }
         }
       }
     }
