@@ -7,14 +7,18 @@ the deployment layout is the #1 source of confusion.
 
 An Omarchy (Hyprland/Quickshell) **bar-widget plugin** that tracks typing
 speed (WPM), a keyboard-vs-mouse navigation split, SUPER+K cheatsheet usage,
-and app-launch method (keybind vs. panel). A local Python daemon reads
-`/dev/input/event*` + the Hyprland IPC socket, writes SQLite aggregates, and
-serves them to the QML widget over a Unix socket.
+app-launch method (keybind vs. panel), and per-key press counts. A local
+Python daemon reads `/dev/input/event*` + the Hyprland IPC socket, writes
+SQLite aggregates, and serves them to the QML widget over a Unix socket.
 
 **Privacy stance (hard constraint):** only derived aggregates are ever
-persisted or surfaced. Raw key codes / coordinates / content are classified in
-memory and discarded. Never add anything that leaks raw keystrokes, what was
-typed, or exact cursor positions.
+persisted or surfaced. Raw events, coordinates, and content are classified in
+memory and discarded. The one aggregate keyed by key code is `key_counts`: per
+local day, per keyboard name, per (key code, held-modifier bitmask), a press
+count. It has no time of day, no key order, no sequences, bigrams or n-grams,
+and no text. Never add anything that leaks a keystroke stream, the order of
+keys, what was typed, or exact cursor positions. Keep `key_counts` a
+histogram: do not add timestamps, finer time buckets, or key-pair columns.
 
 **Config stance (hard constraint):** this project owns exactly three paths
 (see "Three copies" below) and nothing else. Never edit `~/.config/hypr/`, or
@@ -44,10 +48,19 @@ Back end (`backend/*.py`):
 | `daemon.py` | lifecycle + socket protocol dispatch table (`_COMMANDS`) |
 | `storage.py` | SQLite aggregates, retention sweep, `StorageClosed` |
 | `evdev_reader.py` | device discovery, event classification, input-access health |
+| `key_counts.py` | `KeyCounter` (presses per device, code, modifiers), the `MOD_BITS` table, key names |
 | `hypr_ipc.py` | Hyprland socket2 event client with reconnect |
 | `keybinds.py` | live allowlists parsed from `hyprctl binds -j` |
 | `nav_attrib.py`, `app_launch_attrib.py`, `wpm.py` | attribution heuristics |
 | `protocol.py` | newline-delimited JSON request/response/event helpers |
+
+Tools (`tools/`):
+
+| File | Role |
+|---|---|
+| `smoke_daemon.py` | boots the real daemon on a real socket and checks shutdown |
+| `key_heatmap.py` | exports `key_heatmap` from the running daemon as JSON or CSV (stdlib only) |
+| `lint-qml.sh`, `check-version.sh` | the QML and version gates under "Checks" |
 
 ## Critical: this project has THREE copies
 
@@ -139,6 +152,12 @@ has a `.venv`.
   protocol error.
 - **`get_log` is bounded.** The panel polls it; returning the whole 400-line
   ring on every poll is what made the shell hitch.
+- **`key_heatmap` is request-only.** The command takes `window` and an
+  optional `device`, and answers with `devices`, `total`, `keys` (each with
+  `code`, `mods`, `count`, `name`) and the `mod_bits` table. Clients read
+  `mod_bits` instead of hardcoding the bitmask. It is never pushed: a flush
+  that wrote only key counts returns False from `Storage.flush`, so typing
+  does not trigger a stats push every two seconds.
 - **Derived arrays are memoized in `StatsPanel.qml`.** Calling a `Fmt.*`
   helper inline in a binding allocates a fresh array, and a fresh array as a
   `Repeater` model rebuilds every delegate.

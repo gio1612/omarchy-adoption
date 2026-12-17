@@ -1,9 +1,11 @@
 """Evdev device discovery and raw keyboard/mouse event classification.
 
 Rescans for hot-plugged devices, classifies each event, and immediately
-discards the raw evdev event after classification -- nothing raw is queued or
-persisted. Requires the running user to already be in the `input` group (no
-root/setuid needed to read /dev/input/event*).
+discards the raw evdev event after classification -- no event, timestamp or
+key sequence is queued or persisted. The one thing kept per key code is a
+press count (key_counts.KeyCounter): which key, with which modifiers held, on
+which keyboard, how many times. Requires the running user to already be in
+the `input` group (no root/setuid needed to read /dev/input/event*).
 
 Optional audit logging: when `logging_enabled` is True, device discovery and
 classifications are emitted to an `on_log` callback (wired by the daemon to a
@@ -22,6 +24,7 @@ from collections.abc import Callable
 
 import evdev
 from evdev import ecodes as e
+from key_counts import KeyCounter, KeyCountKey, device_label
 from keybinds import NavComboMatcher
 from wpm import TypingBurst, TypingTracker
 
@@ -218,9 +221,10 @@ class TrackpadScrollDetector:
 
 
 class EvdevSource:
-    """Owns the TypingTracker (1:1 with the raw keyboard event stream) and
-    drives a shared NavComboMatcher's held-modifier state. Emits only derived
-    signals via callbacks -- never a raw event or key code."""
+    """Owns the TypingTracker and KeyCounter (1:1 with the raw keyboard event
+    stream) and drives a shared NavComboMatcher's held-modifier state. Emits
+    only derived signals via callbacks, plus per-key press counts through
+    drain_key_counts -- never a raw event or a key sequence."""
 
     def __init__(self, nav_matcher: NavComboMatcher,
                  on_typing_burst: Callable[[TypingBurst], None],
@@ -241,6 +245,10 @@ class EvdevSource:
         self.logging_enabled = logging_enabled
         self._on_log = on_log
         self._typing = TypingTracker()
+        self._key_counter = KeyCounter()
+        # path -> device_label(name), set at discovery. Key counts are keyed
+        # by label so a keyboard's sibling nodes count as one device.
+        self._device_labels: dict[str, str] = {}
         self._stop = False
         self._devices: dict[str, asyncio.Task] = {}
         self._trackpads: dict[str, TrackpadScrollDetector] = {}
@@ -260,6 +268,10 @@ class EvdevSource:
         self._stop = True
         for task in self._devices.values():
             task.cancel()
+
+    def drain_key_counts(self) -> dict[KeyCountKey, int]:
+        """Per-key press counts since the last drain (see key_counts)."""
+        return self._key_counter.drain()
 
     def flush_typing(self) -> TypingBurst | None:
         """Force-close any open typing burst (daemon shutdown)."""
@@ -314,6 +326,7 @@ class EvdevSource:
                     self.register_trackpad(path, trackpad_res)
                 if is_keyboard:
                     self._keyboards.add(path)
+                self._device_labels[path] = device_label(name)
                 kinds = ("".join((" trackpad" if trackpad_res is not None else "",
                                   " keyboard" if is_keyboard else "")))
                 self._log(f"device:{path} name={name!r}{kinds}")
@@ -375,6 +388,7 @@ class EvdevSource:
             self._devices.pop(path, None)
             self._trackpads.pop(path, None)
             self._keyboards.discard(path)
+            self._device_labels.pop(path, None)
             with contextlib.suppress(OSError):
                 device.close()
 
@@ -383,6 +397,9 @@ class EvdevSource:
         # wheel tick, and the f-string costs more than the event handling.
         audit = path is not None and self.logging_enabled
         if event.type == e.EV_KEY:
+            label = self._device_labels.get(path)
+            if label is not None:
+                self._key_counter.on_key(label, event.code, event.value)
             if audit:
                 if event.code in _MOUSE_BUTTONS and event.value == 1:
                     self._log(f"device:{path} mouse:click")

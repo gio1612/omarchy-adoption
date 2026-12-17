@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.gio1612.omarchy-adoption",
   "name": "Omarchy Adoption Tracker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "gio1612",
   "license": "MIT",
   "description": "Local-only typing speed, mouse-vs-keyboard navigation split, and SUPER+K cheatsheet usage. No content is ever stored, no network calls.",

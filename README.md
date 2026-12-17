@@ -9,9 +9,12 @@ lean on Hyprland's keyboard-driven workflow versus the mouse:
 - **Keyboard vs. mouse navigation split**, for window/workspace switching
 - **App launches**: keybind vs. the Omarchy/apps menu
 - **SUPER+K usage count** (how often you open the keybindings cheatsheet)
+- **Per-key usage**: how often each key is pressed, per keyboard and modifier
+  combination, for a heatmap and for keyboard-layout work
 
-Everything is derived and aggregated locally. **No raw keystrokes, characters,
-or content are ever stored** — only timing/counts. **No network calls.**
+Everything is derived and aggregated locally. **No keystroke log, typed text,
+or key order is ever stored**: only timings, counts, and a per-day press count
+for each key. **No network calls.**
 
 ---
 
@@ -117,12 +120,18 @@ kept in case you reinstall.
 - Raw keyboard/mouse events are classified in memory and discarded
   immediately — only derived aggregates (WPM values, keyboard/mouse event
   counts, timestamps) ever reach disk.
+- Per-key usage is a histogram. For each day it stores one row per
+  keyboard name, key code, and set of held modifiers (Shift, Ctrl, Alt, AltGr,
+  Super), with the number of presses. It stores no time of day, no order of
+  keys, no sequences or pairs of keys, and no text, so what you typed cannot
+  be rebuilt from it. It does show which keys you use and how often, so
+  treat the database file as private.
 - All data lives in one local SQLite file:
   `~/.local/share/omarchy-adoption-tracker/tracker.db`.
 - No network calls, anywhere, ever.
 - Raw per-event rows are pruned after 90 days; the small daily aggregate
-  rollup is kept indefinitely so long-term trends survive. The sweep runs at
-  most once per local day.
+  rollup and the per-key counts are kept indefinitely so long-term trends
+  survive. The sweep runs at most once per local day.
 
 ## Stats windows & records
 
@@ -164,11 +173,28 @@ echo '{"v":1,"id":1,"command":"set_mouse_weight","value":2.0}' | \
 Values are clamped to `[0.1, 10.0]`. Only the *percentage* is weighted — raw
 counts are always reported unweighted.
 
+## Key heatmap export
+
+`tools/key_heatmap.py` asks the running daemon for per-key counts and prints
+them as JSON or CSV (columns `name,code,mods,count`). `mods` is a bitmask:
+Shift 1, Ctrl 2, Alt 4, AltGr 8, Super 16. AltGr is kept apart from Alt
+because layouts such as Spanish (Latin America) type symbols with it.
+
+```sh
+python3 tools/key_heatmap.py --window month --format csv > keys.csv
+python3 tools/key_heatmap.py --device "DH747 W Corne"   # one keyboard
+```
+
+The `devices` list in the JSON output gives the keyboard names to pass to
+`--device`. The same data comes from the socket command
+`{"command":"key_heatmap","window":"week","device":"..."}`.
+
 ## How it works (brief)
 
 A small Python daemon (`backend/daemon.py`) reads:
 
-- `/dev/input/event*` for typing bursts and deliberate pointer actions —
+- `/dev/input/event*` for typing bursts, per-key press counts, and deliberate
+  pointer actions —
   **button clicks, wheel scrolls and two-finger trackpad scrolls only;
   single-finger/cursor movement is ignored on purpose**;
 - Hyprland's own IPC event socket for window/workspace changes and

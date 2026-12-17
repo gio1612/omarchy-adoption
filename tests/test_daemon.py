@@ -105,6 +105,53 @@ def test_set_mouse_weight_clamps(tracker):
     assert reply["result"]["mouse_weight"] == 10.0
 
 
+# ------------------------------------------------------------- key heatmap
+
+def test_key_heatmap_names_keys_and_carries_the_modifier_table(tracker):
+    tracker.storage.queue_key_counts({("DH747 W Corne", 16, 8): 4,
+                                      ("DH747 W Corne", 30, 0): 2,
+                                      ("Laptop", 30, 1): 1})
+    tracker.storage.flush()
+    writer = FakeWriter()
+
+    reply = asyncio.run(_request(tracker, writer, "key_heatmap", window="week"))
+    result = reply["result"]
+    assert reply["ok"] is True
+    assert result["window"] == "week"
+    assert result["mod_bits"] == {"shift": 1, "ctrl": 2, "alt": 4, "altgr": 8, "super": 16}
+    assert result["keys"] == [
+        {"code": 16, "mods": 8, "count": 4, "name": "KEY_Q"},
+        {"code": 30, "mods": 0, "count": 2, "name": "KEY_A"},
+        {"code": 30, "mods": 1, "count": 1, "name": "KEY_A"},
+    ]
+    assert result["total"] == 7
+
+    reply = asyncio.run(_request(tracker, writer, "key_heatmap", device="Laptop"))
+    assert reply["result"]["window"] == "today"
+    assert reply["result"]["device"] == "Laptop"
+    assert reply["result"]["total"] == 1
+    assert len(reply["result"]["devices"]) == 2
+
+
+def test_key_heatmap_does_not_change_the_pushed_stats_window(tracker):
+    writer = FakeWriter()
+
+    async def scenario():
+        await _request(tracker, writer, "stats", window="week")
+        await _request(tracker, writer, "key_heatmap", window="all")
+        await tracker._push_stats_update()
+
+    asyncio.run(scenario())
+    assert writer.messages("event")[-1]["state"]["window"] == "week"
+
+
+def test_key_heatmap_rejects_a_non_string_device(tracker):
+    writer = FakeWriter()
+    reply = asyncio.run(_request(tracker, writer, "key_heatmap", device=7))
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "invalid_value"
+
+
 # ----------------------------------------------------- audit log windowing
 
 def test_get_log_returns_only_the_newest_slice(tracker):
@@ -172,7 +219,7 @@ def test_request_after_storage_close_returns_an_error(tracker):
     service on every shutdown that raced an in-flight request."""
     tracker.storage.close()
     writer = FakeWriter()
-    for command in ("stats", "records", "history"):
+    for command in ("stats", "records", "history", "key_heatmap"):
         reply = asyncio.run(_request(tracker, writer, command))
         assert reply["ok"] is False
         assert reply["error"]["code"] == "shutting_down"

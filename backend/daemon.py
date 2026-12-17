@@ -4,8 +4,10 @@
 Ties together evdev input classification, Hyprland IPC nav-attribution, and
 the SUPER+K cheatsheet combo detected straight off the raw keyboard stream
 into local SQLite aggregates, served to the plugin's Quickshell
-BarWidget/Panel over a Unix socket. Local-only: no network calls, no raw
-keycodes or content ever persisted.
+BarWidget/Panel over a Unix socket. Local-only: no network calls. Nothing
+typed is ever persisted: no key events, timestamps of keys, order or
+sequences. Per key code the daemon keeps only a per-day press count, split by
+keyboard and held modifiers, served by the `key_heatmap` command.
 
 Structure:
 
@@ -37,12 +39,13 @@ import evdev
 from app_launch_attrib import AppLaunchAttributor
 from evdev_reader import EvdevSource
 from hypr_ipc import HyprSocketClient
+from key_counts import MOD_BITS, key_name
 from keybinds import NavComboMatcher, fetch_keybind_allowlists
 from nav_attrib import EpisodeCoalescer, NavAttributor
 from protocol import PROTOCOL_VERSION, dumps, event, parse_line, response
 from storage import Storage, StorageClosed
 
-DAEMON_VERSION = "0.2.0"
+DAEMON_VERSION = "0.3.0"
 SLUG = "omarchy-adoption-tracker"
 
 FLUSH_INTERVAL_S = 2.0
@@ -264,6 +267,7 @@ class Daemon:
             burst = self.evdev_source.check_idle()
             if burst is not None:
                 self.storage.queue_typing_burst(burst)
+            self.storage.queue_key_counts(self.evdev_source.drain_key_counts())
             if not self.storage.has_pending():
                 continue
             try:
@@ -478,6 +482,7 @@ class Daemon:
         burst = self.evdev_source.flush_typing()
         if burst is not None:
             self.storage.queue_typing_burst(burst)
+        self.storage.queue_key_counts(self.evdev_source.drain_key_counts())
         with contextlib.suppress(Exception):
             self.storage.flush()
         self.storage.close()
@@ -520,6 +525,18 @@ async def _cmd_history(daemon: Daemon, message: dict, client: _Client) -> dict:
     return await daemon._db(daemon.storage.get_daily_history, days)
 
 
+async def _cmd_key_heatmap(daemon: Daemon, message: dict, client: _Client) -> dict:
+    device = message.get("device")
+    if device is not None and not isinstance(device, str):
+        raise ValueError(f"device must be a string, got {device!r}")
+    heatmap = await daemon._db(daemon.storage.get_key_heatmap,
+                               normalize_window(message.get("window")), device)
+    for key in heatmap["keys"]:
+        key["name"] = key_name(key["code"])
+    heatmap["mod_bits"] = MOD_BITS
+    return heatmap
+
+
 async def _cmd_get_log(daemon: Daemon, message: dict, client: _Client) -> dict:
     try:
         limit = int(message.get("limit", AUDIT_LOG_DEFAULT_LIMIT))
@@ -557,6 +574,7 @@ _COMMANDS: dict[str, _Handler] = {
     "stats": _cmd_stats,
     "records": _cmd_records,
     "history": _cmd_history,
+    "key_heatmap": _cmd_key_heatmap,
     "get_log": _cmd_get_log,
     "set_logging": _cmd_set_logging,
     "set_mouse_weight": _cmd_set_mouse_weight,

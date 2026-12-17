@@ -108,6 +108,23 @@ async def main() -> int:
         reply = await client.request("get_log")
         check(reply["ok"] is True and "lines" in reply["result"], "get_log succeeds")
 
+        # Fake keyboards, so whatever real keys reach this daemon cannot clash.
+        tracker.storage.queue_key_counts({("Smoke Corne", 16, 8): 3})
+        await tracker._db(tracker.storage.flush)
+        reply = await client.request("key_heatmap", window="all", device="Smoke Corne")
+        check(reply["ok"] is True and reply["result"]["keys"]
+              == [{"code": 16, "mods": 8, "count": 3, "name": "KEY_Q"}],
+              "key_heatmap returns named per-key counts")
+
+        export = await asyncio.create_subprocess_exec(
+            sys.executable, os.path.join(REPO_ROOT, "tools", "key_heatmap.py"),
+            "--format", "csv", "--device", "Smoke Corne", "--socket", sock,
+            stdout=asyncio.subprocess.PIPE)
+        csv_out, _ = await asyncio.wait_for(export.communicate(), 10)
+        check(export.returncode == 0
+              and csv_out.decode().split() == ["name,code,mods,count", "KEY_Q,16,8,3"],
+              "tools/key_heatmap.py exports CSV over the real socket")
+
         reply = await client.request("set_mouse_weight", value=2.5)
         check(reply["ok"] is True and reply["result"]["mouse_weight"] == 2.5,
               "set_mouse_weight persists a value")
@@ -126,6 +143,11 @@ async def main() -> int:
               "connection still alive after error responses")
 
         print("shutdown:")
+        # Presses not yet flushed must still reach the database.
+        counter = tracker.evdev_source._key_counter
+        counter.on_key("Smoke Laptop", 30, 1)
+        counter.on_key("Smoke Laptop", 30, 0)
+
         # SIGTERM with a client still connected -- exactly the shape systemd
         # produces on `systemctl --user restart`, and exactly the shape that
         # used to crash the service.
@@ -143,6 +165,12 @@ async def main() -> int:
         check(clean, "SIGTERM with a connected client shuts down cleanly")
         check(not os.path.exists(sock), "socket file was removed on shutdown")
         check(tracker.storage.closed, "storage was closed")
+
+        from storage import Storage
+        reopened = Storage(mod.default_db_path())
+        laptop = reopened.get_key_heatmap("all", "Smoke Laptop")
+        reopened.close()
+        check(laptop["total"] == 1, "key counts pending at SIGTERM were flushed")
 
         await client.close()
 

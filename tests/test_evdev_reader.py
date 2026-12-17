@@ -1,3 +1,5 @@
+import asyncio
+
 import evdev_reader as mod
 import pytest
 from evdev import ecodes as e
@@ -282,6 +284,45 @@ def test_logging_reports_keyboard_keystrokes():
     source._handle_event(FakeEvent(e.EV_KEY, e.KEY_A, 0), "/dev/input/eventKB")
     assert any("key" in line for line in logged)
     assert not any("mouse:click" in line for line in logged)
+
+
+# ---------------------------------------------------------------------------
+# Per-key press counts
+# ---------------------------------------------------------------------------
+
+class _ReadableDevice:
+    def __init__(self, events):
+        self._events = events
+
+    async def async_read_loop(self):
+        for event in self._events:
+            yield event
+
+    def close(self):
+        pass
+
+
+def test_key_presses_are_counted_under_the_keyboard_label(monkeypatch):
+    """A keyboard's "Consumer Control" sibling node counts under the
+    keyboard's own name, and mouse buttons never enter the key counts."""
+    source, calls = make_source()
+    events = [FakeEvent(e.EV_KEY, e.KEY_A, 1), FakeEvent(e.EV_KEY, e.KEY_A, 2),
+              FakeEvent(e.EV_KEY, e.KEY_A, 0), FakeEvent(e.EV_KEY, e.BTN_LEFT, 1)]
+    monkeypatch.setattr(source, "_discover", lambda: [
+        ("/dev/input/event7", _ReadableDevice(events), None, False,
+         "DH747 W Corne Consumer Control")])
+
+    async def scenario():
+        task = asyncio.create_task(source.run())
+        for _ in range(200):
+            if calls["mouse"]:          # the last event has been handled
+                break
+            await asyncio.sleep(0.01)
+        source.stop()
+        task.cancel()
+
+    asyncio.run(scenario())
+    assert source.drain_key_counts() == {("DH747 W Corne", e.KEY_A, 0): 1}
 
 
 # ---------------------------------------------------------------------------
