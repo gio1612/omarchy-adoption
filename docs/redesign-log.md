@@ -94,3 +94,7 @@ no step.
 | 5 `layout` in `key_heatmap`, `hyprctl.py`, SLF lint on tests and tools | ffd78d9 | pytest, ruff, smoke |
 | 6 `setup.sh --update` as the one install step, unit paths from the data dir, tag-only release, migration under the write lock | 420c937 | `setup.sh --update` in a sandbox HOME (stale module removed, unit rendered, `systemd-analyze verify`); shellcheck; pytest |
 | 7 AGENTS.md and README for the new model | this commit | doc only; all checks |
+| 8 Launch arm only on exec binds (review finding: any bind armed it) | d2f9bc7 | failing test first; pytest |
+| 9 Panel on protocol v2 (branch `iteration/6-redesign-ui`), merged | be00cef + merge | lint-qml, node --test 22/22, offscreen renders read, plugin validate |
+| 10 Integration: AGENTS panel table, node check, bests header | f3441c6 | all checks; v2 daemon on a copy of the real DB answered every command and its replies rendered through StatsFormat.js |
+| 11 Deploy 2026-12-17 16:20 | — | live DB backed up to `tracker.pre-v2-backup.db`; migration → user_version 2; socket answers protocol 2; `layout` = latam; no shell errors. Live nav attribution not yet observed (no input since deploy) |
