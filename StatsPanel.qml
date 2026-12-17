@@ -106,7 +106,7 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    contentWidth: fittedContentWidth(Style.space(300))
+    contentWidth: fittedContentWidth(Style.space(600))
     contentHeight: fittedContentHeight(keyboardPanel.loadedContentHeight)
     focusTarget: keyboardPanel.loadedContent
 
