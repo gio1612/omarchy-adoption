@@ -39,8 +39,9 @@ import evdev
 from app_launch_attrib import AppLaunchAttributor
 from evdev_reader import EvdevSource
 from hypr_ipc import HyprSocketClient
-from key_counts import MOD_BITS, key_name
+from key_counts import key_name
 from keybinds import NavComboMatcher, fetch_keybind_allowlists
+from modifiers import MOD_BITS
 from nav_attrib import EpisodeCoalescer, NavAttributor
 from protocol import (
     PROTOCOL_VERSION,

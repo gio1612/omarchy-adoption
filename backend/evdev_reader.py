@@ -26,6 +26,7 @@ import evdev
 from evdev import ecodes as e
 from key_counts import KeyCounter, KeyCountKey, device_label
 from keybinds import NavComboMatcher
+from modifiers import ModifierState, is_modifier
 from wpm import TypingBurst, TypingTracker
 
 RESCAN_INTERVAL_S = 20
@@ -246,6 +247,7 @@ class EvdevSource:
         self._on_log = on_log
         self._typing = TypingTracker()
         self._key_counter = KeyCounter()
+        self._modifiers = ModifierState()
         # path -> device_label(name), set at discovery. Key counts are keyed
         # by label so a keyboard's sibling nodes count as one device.
         self._device_labels: dict[str, str] = {}
@@ -394,6 +396,7 @@ class EvdevSource:
             self._trackpads.pop(path, None)
             self._keyboards.discard(path)
             self._device_labels.pop(path, None)
+            self._modifiers.forget(path)
             with contextlib.suppress(OSError):
                 device.close()
 
@@ -403,14 +406,19 @@ class EvdevSource:
         audit = path is not None and self.logging_enabled
         if event.type == e.EV_KEY:
             label = self._device_labels.get(path)
-            if label is not None:
-                self._key_counter.on_key(label, event.code, event.value)
+            if label is not None and event.value == 1:
+                self._key_counter.on_press(
+                    label, event.code, self._modifiers.heatmap_mods())
+            self._modifiers.update(path, event.code, event.value)
             if audit:
                 if event.code in _MOUSE_BUTTONS and event.value == 1:
                     self._log(f"device:{path} mouse:click")
                 else:
                     self._log(f"device:{path} key")
             self._handle_key(event.code, event.value, time.monotonic(), time.time())
+        elif event.type == e.EV_SYN and event.code == e.SYN_DROPPED:
+            # The kernel lost events for this node, releases included.
+            self._modifiers.forget(path)
         elif event.type == e.EV_REL:
             if audit and event.code in _MOUSE_WHEEL:
                 self._log(f"device:{path} mouse:wheel")
@@ -430,20 +438,21 @@ class EvdevSource:
                 self._on_mouse_activity(now)
             return
 
-        is_modifier = self._nav_matcher.on_modifier_event(code, pressed=value in (1, 2))
-        if value == 1 and not is_modifier:
-            if self._nav_matcher.matches(code):
-                self._on_keyboard_nav_combo(now)
-            if self._nav_matcher.matches_app_launch(code):
-                self._on_app_launch_keybind_combo(now)
-            if self._nav_matcher.matches_panel_launch(code):
-                self._on_panel_launch_combo(now)
-            if self._nav_matcher.matches_cheatsheet(code):
-                # wall-clock timestamp: this one goes straight to storage,
-                # unlike the nav channels which correlate in monotonic time.
-                self._on_cheatsheet_combo(wall)
+        if value != 1 or is_modifier(code):
+            return
+        modmask = self._modifiers.hypr_mask()
+        if self._nav_matcher.matches(code, modmask):
+            self._on_keyboard_nav_combo(now)
+        if self._nav_matcher.matches_app_launch(code, modmask):
+            self._on_app_launch_keybind_combo(now)
+        if self._nav_matcher.matches_panel_launch(code, modmask):
+            self._on_panel_launch_combo(now)
+        if self._nav_matcher.matches_cheatsheet(code, modmask):
+            # wall-clock timestamp: this one goes straight to storage,
+            # unlike the nav channels which correlate in monotonic time.
+            self._on_cheatsheet_combo(wall)
 
-        burst = self._typing.on_key_event(code, value, now, wall)
+        burst = self._typing.on_press(code, self._modifiers.shortcut_held(), now, wall)
         if burst is not None:
             self._on_typing_burst(burst)
 

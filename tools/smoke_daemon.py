@@ -143,8 +143,7 @@ async def main() -> int:
         print("shutdown:")
         # Presses not yet flushed must still reach the database.
         counter = tracker.evdev_source._key_counter
-        counter.on_key("Smoke Laptop", 30, 1)
-        counter.on_key("Smoke Laptop", 30, 0)
+        counter.on_press("Smoke Laptop", 30, 0)
 
         # SIGTERM with a client still connected: what systemd does on
         # `systemctl --user restart`.

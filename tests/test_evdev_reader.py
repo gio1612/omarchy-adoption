@@ -325,6 +325,44 @@ def test_key_presses_are_counted_under_the_keyboard_label(monkeypatch):
     assert source.drain_key_counts() == {("DH747 W Corne", e.KEY_A, 0): 1}
 
 
+def _press(source, path, *codes):
+    for code in codes:
+        source._handle_event(FakeEvent(e.EV_KEY, code, 1), path)
+
+
+def test_a_modifier_press_counts_with_the_other_modifiers_held():
+    source, _ = make_source()
+    source._device_labels["kb"] = "KB"
+    _press(source, "kb", e.KEY_LEFTCTRL, e.KEY_LEFTSHIFT, e.KEY_T)
+    assert source.drain_key_counts() == {
+        ("KB", e.KEY_LEFTCTRL, 0): 1, ("KB", e.KEY_LEFTSHIFT, 2): 1, ("KB", e.KEY_T, 3): 1}
+
+
+class _Unplugged(_ReadableDevice):
+    async def async_read_loop(self):
+        for event in self._events:
+            yield event
+        raise OSError(19, "No such device")
+
+
+def test_super_held_on_an_unplugged_keyboard_is_released():
+    source, calls = make_source_with_matcher()
+    source._device_labels.update({"/dev/input/event3": "A", "/dev/input/event4": "B"})
+    asyncio.run(source._read_device("/dev/input/event3", _Unplugged(
+        [FakeEvent(e.EV_KEY, e.KEY_LEFTMETA, 1)])))
+    _press(source, "/dev/input/event4", e.KEY_K)
+    assert calls["cheatsheet"] == []
+    assert source.drain_key_counts()[("B", e.KEY_K, 0)] == 1
+
+
+def test_syn_dropped_releases_the_devices_modifiers():
+    source, calls = make_source_with_matcher()
+    _press(source, "kb", e.KEY_LEFTMETA)
+    source._handle_event(FakeEvent(e.EV_SYN, e.SYN_DROPPED, 0), "kb")
+    _press(source, "kb", e.KEY_K)
+    assert calls["cheatsheet"] == []
+
+
 # ---------------------------------------------------------------------------
 # Trackpad enrollment is explicit
 # ---------------------------------------------------------------------------

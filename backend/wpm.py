@@ -17,16 +17,6 @@ MIN_KEYSTROKES = 5
 MIN_DURATION_MS = 300
 CHARS_PER_WORD = 5
 
-# Modifiers that indicate "this keydown is probably a keybind, not prose" for
-# WPM-gating purposes. Shift is deliberately excluded here: Shift+letter is
-# ordinary typing (capitals, punctuation), not a navigation combo. Ctrl/Alt/
-# Super are the modifiers Hyprland binds actually use for dispatchers.
-NAV_GATING_MODIFIERS = frozenset({
-    e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL,
-    e.KEY_LEFTALT, e.KEY_RIGHTALT,
-    e.KEY_LEFTMETA, e.KEY_RIGHTMETA,
-})
-
 _LETTERS = frozenset(getattr(e, f"KEY_{c}") for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _DIGITS_ROW = frozenset(getattr(e, f"KEY_{d}") for d in "0123456789")
 _KEYPAD_DIGITS = frozenset(getattr(e, f"KEY_KP{d}") for d in "0123456789")
@@ -61,24 +51,15 @@ class TypingTracker:
         self._idle_gap_ms = idle_gap_ms
         self._min_keystrokes = min_keystrokes
         self._min_duration_ms = min_duration_ms
-        self._held_gating_modifiers: set[int] = set()
         self._burst_start: float | None = None
         self._burst_last: float | None = None
         self._burst_count = 0
 
-    def on_key_event(self, code: int, value: int, monotonic_ts: float,
-                      wall_ts: float) -> TypingBurst | None:
-        """Feed one raw evdev key event. Returns a closed burst, if any."""
-        if code in NAV_GATING_MODIFIERS:
-            if value == 0:
-                self._held_gating_modifiers.discard(code)
-            elif value == 1:
-                self._held_gating_modifiers.add(code)
-            return None
-
-        if value != 1:
-            return None
-        if code not in TYPING_KEYS or self._held_gating_modifiers:
+    def on_press(self, code: int, shortcut: bool, monotonic_ts: float,
+                 wall_ts: float) -> TypingBurst | None:
+        """Feed one keydown; `shortcut` when Ctrl, Alt or Super is held.
+        Returns the burst this press closed, if any."""
+        if code not in TYPING_KEYS or shortcut:
             return None
 
         closed = None

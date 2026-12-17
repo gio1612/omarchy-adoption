@@ -4,7 +4,6 @@ import os
 
 import keybinds
 import pytest
-from evdev import ecodes as e
 from keybinds import NavComboMatcher, _allowlists_from_binds
 
 
@@ -198,66 +197,6 @@ def test_cheatsheet_wrong_description_stays_out():
         bind(key="K", modmask=64, description="Terminal"),
     ])
     assert allow["cheatsheet"] == set()
-
-
-def _held_super(matcher):
-    matcher.on_modifier_event(e.KEY_LEFTMETA, pressed=True)
-
-
-def test_matcher_matches_app_launch_allowlist():
-    matcher = NavComboMatcher()
-    matcher.update_app_launch_allowlist({(64, "RETURN")})
-    _held_super(matcher)
-    assert matcher.matches_app_launch(e.KEY_ENTER) is True
-    assert matcher.matches_panel_launch(e.KEY_ENTER) is False
-    assert matcher.matches(e.KEY_ENTER) is False
-
-
-def test_matcher_matches_panel_launch_allowlist():
-    matcher = NavComboMatcher()
-    matcher.update_panel_launch_allowlist({(64, "SPACE")})
-    _held_super(matcher)
-    assert matcher.matches_panel_launch(e.KEY_SPACE) is True
-    assert matcher.matches_app_launch(e.KEY_SPACE) is False
-
-
-def test_matcher_app_launch_requires_modifier():
-    matcher = NavComboMatcher()
-    matcher.update_app_launch_allowlist({(64, "RETURN")})
-    # no modifier held -- current_modmask is 0, never matches
-    assert matcher.matches_app_launch(e.KEY_ENTER) is False
-
-
-def test_matcher_three_allowlists_are_independent():
-    matcher = NavComboMatcher()
-    matcher.update_allowlist({(64, "LEFT")})
-    matcher.update_app_launch_allowlist({(64, "RETURN")})
-    matcher.update_panel_launch_allowlist({(64, "SPACE")})
-    _held_super(matcher)
-    assert matcher.matches(e.KEY_LEFT) is True
-    assert matcher.matches_app_launch(e.KEY_LEFT) is False
-    assert matcher.matches_panel_launch(e.KEY_LEFT) is False
-
-
-def test_matcher_matches_cheatsheet_allowlist():
-    matcher = NavComboMatcher()
-    matcher.update_cheatsheet_allowlist({(64, "K")})
-    _held_super(matcher)
-    assert matcher.matches_cheatsheet(e.KEY_K) is True
-    assert matcher.matches(e.KEY_K) is False
-    assert matcher.matches_panel_launch(e.KEY_K) is False
-
-
-def test_matcher_cheatsheet_channel_is_independent_from_others():
-    matcher = NavComboMatcher()
-    matcher.update_allowlist({(64, "LEFT")})
-    matcher.update_panel_launch_allowlist({(64, "SPACE")})
-    matcher.update_cheatsheet_allowlist({(64, "K")})
-    _held_super(matcher)
-    assert matcher.matches(e.KEY_LEFT) is True
-    assert matcher.matches_cheatsheet(e.KEY_LEFT) is False
-    assert matcher.matches_cheatsheet(e.KEY_SPACE) is False
-    assert matcher.matches(e.KEY_K) is False
 
 
 # ---------------------------------------------------------------------------

@@ -84,15 +84,6 @@ PANEL_LAUNCH_DESCRIPTIONS = frozenset({"Omarchy menu", "Apps menu"})
 # allowlist instead of being guessed.
 CHEATSHEET_DESCRIPTIONS = frozenset({"Keybindings"})
 
-# Hyprland's own modmask bit values (SHIFT=1, CAPS=2, CTRL=4, ALT=8,
-# NUMLOCK=16, MOD3=32, SUPER=64, MOD5=128) -- confirmed against this
-# machine's live `hyprctl binds -j` output (SUPER+K -> modmask 64,
-# SUPER+ALT+K -> 72, SUPER+CTRL+K -> 68).
-MOD_BIT_SHIFT = 1
-MOD_BIT_CTRL = 4
-MOD_BIT_ALT = 8
-MOD_BIT_SUPER = 64
-
 # evdev key code -> Hyprland "key" name. Best-effort: Hyprland's key names
 # roughly follow X11 keysym names, which evdev codes don't directly carry. A
 # code missing from this table simply never matches the allowlist -- it falls
@@ -237,25 +228,15 @@ def _is_nav_description(description) -> bool:
 
 
 class NavComboMatcher:
-    """Tracks held-modifier state and checks a keydown against the live
-    nav-dispatcher allowlist. Only ever consulted for combos with at least one
-    modifier held -- a bare, unmodified keystroke never reaches here.
-
-    Now serves four purposes -- nav / app-launch / panel-launch / cheatsheet
-    detection -- all sharing the same held-modifier state tracking, since only
-    one modifier-state machine is needed regardless of how many allowlists are
-    checked against it. Class name kept as NavComboMatcher to minimize diff
-    size; a rename is not required for the app-launch/cheatsheet addenda."""
+    """Checks a keydown, with Hyprland's modmask of the modifiers held,
+    against the four live allowlists. A combo with no modifier never
+    matches: it cannot be told apart from typing."""
 
     def __init__(self) -> None:
         self._allowlist: set[tuple[int, str]] = set()
         self._app_launch_allowlist: set[tuple[int, str]] = set()
         self._panel_launch_allowlist: set[tuple[int, str]] = set()
         self._cheatsheet_allowlist: set[tuple[int, str]] = set()
-        self._held_shift = False
-        self._held_ctrl = False
-        self._held_alt = False
-        self._held_super = False
 
     @property
     def bind_counts(self) -> dict[str, int]:
@@ -286,49 +267,20 @@ class NavComboMatcher:
     def update_cheatsheet_allowlist(self, allowlist: set[tuple[int, str]]) -> None:
         self._cheatsheet_allowlist = {(mask, key.upper()) for mask, key in allowlist}
 
-    def on_modifier_event(self, code: int, pressed: bool) -> bool:
-        """Feed KEY_LEFT/RIGHT{SHIFT,CTRL,ALT,META} down/up events. Returns
-        True if this code was a tracked modifier (caller can skip it for
-        other classification)."""
-        if code in (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT):
-            self._held_shift = pressed
-        elif code in (e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL):
-            self._held_ctrl = pressed
-        elif code in (e.KEY_LEFTALT, e.KEY_RIGHTALT):
-            self._held_alt = pressed
-        elif code in (e.KEY_LEFTMETA, e.KEY_RIGHTMETA):
-            self._held_super = pressed
-        else:
-            return False
-        return True
+    def matches(self, code: int, modmask: int) -> bool:
+        return self._matches_against(self._allowlist, code, modmask)
 
-    @property
-    def current_modmask(self) -> int:
-        mask = 0
-        if self._held_shift:
-            mask |= MOD_BIT_SHIFT
-        if self._held_ctrl:
-            mask |= MOD_BIT_CTRL
-        if self._held_alt:
-            mask |= MOD_BIT_ALT
-        if self._held_super:
-            mask |= MOD_BIT_SUPER
-        return mask
+    def matches_app_launch(self, code: int, modmask: int) -> bool:
+        return self._matches_against(self._app_launch_allowlist, code, modmask)
 
-    def matches(self, code: int) -> bool:
-        return self._matches_against(self._allowlist, code)
+    def matches_panel_launch(self, code: int, modmask: int) -> bool:
+        return self._matches_against(self._panel_launch_allowlist, code, modmask)
 
-    def matches_app_launch(self, code: int) -> bool:
-        return self._matches_against(self._app_launch_allowlist, code)
+    def matches_cheatsheet(self, code: int, modmask: int) -> bool:
+        return self._matches_against(self._cheatsheet_allowlist, code, modmask)
 
-    def matches_panel_launch(self, code: int) -> bool:
-        return self._matches_against(self._panel_launch_allowlist, code)
-
-    def matches_cheatsheet(self, code: int) -> bool:
-        return self._matches_against(self._cheatsheet_allowlist, code)
-
-    def _matches_against(self, allowlist: set[tuple[int, str]], code: int) -> bool:
-        modmask = self.current_modmask
+    @staticmethod
+    def _matches_against(allowlist: set[tuple[int, str]], code: int, modmask: int) -> bool:
         if modmask == 0:
             return False
         name = EVDEV_TO_HYPR_KEYNAME.get(code)

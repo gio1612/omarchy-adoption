@@ -9,21 +9,6 @@ from __future__ import annotations
 
 from evdev import ecodes as e
 
-# One row per modifier: protocol name, bit, and the keys that hold it. AltGr
-# stays apart from Alt because on the Spanish LatAm layout AltGr+key is how
-# symbols are typed, and the layout analysis needs to see those separately.
-_MODIFIERS = (
-    ("shift", 1, (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT)),
-    ("ctrl", 2, (e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL)),
-    ("alt", 4, (e.KEY_LEFTALT,)),
-    ("altgr", 8, (e.KEY_RIGHTALT,)),
-    ("super", 16, (e.KEY_LEFTMETA, e.KEY_RIGHTMETA)),
-)
-
-MOD_BITS: dict[str, int] = {name: bit for name, bit, _ in _MODIFIERS}
-_MODIFIER_BIT: dict[int, int] = {
-    code: bit for _, bit, codes in _MODIFIERS for code in codes}
-
 # KEY_* codes sit below 0x100; BTN_* (mouse, touch, pen) start there.
 _FIRST_BTN_CODE = 0x100
 
@@ -53,38 +38,18 @@ def key_name(code: int) -> str:
 
 
 class KeyCounter:
-    """Counts keydowns per (device, code, held modifiers).
-
-    Modifier state is global, not per device: holding Shift on one keyboard
-    and a letter on another still types a capital. Lives on the event-loop
-    thread with every caller, so it takes no lock."""
+    """Counts keydowns per (device, code, held modifiers). Lives on the
+    event-loop thread with every caller, so it takes no lock."""
 
     def __init__(self) -> None:
-        self._held: set[int] = set()
         self._counts: dict[KeyCountKey, int] = {}
 
-    def _mods(self) -> int:
-        mods = 0
-        for code in self._held:
-            mods |= _MODIFIER_BIT[code]
-        return mods
-
-    def on_key(self, device: str, code: int, value: int) -> None:
-        """`value` is evdev's: 1 press, 2 autorepeat, 0 release."""
+    def on_press(self, device: str, code: int, mods: int) -> None:
+        """One keydown (not autorepeat) with the heatmap `mods` held."""
         if code >= _FIRST_BTN_CODE:
             return
-        if value == 0:
-            self._held.discard(code)
-            return
-        if value != 1:
-            return
-        # A modifier press counts with the *other* modifiers held, even if a
-        # lost release left this one marked as held.
-        self._held.discard(code)
-        key = (device, code, self._mods())
+        key = (device, code, mods)
         self._counts[key] = self._counts.get(key, 0) + 1
-        if code in _MODIFIER_BIT:
-            self._held.add(code)
 
     def drain(self) -> dict[KeyCountKey, int]:
         """Returns the counts since the last drain and starts over."""
