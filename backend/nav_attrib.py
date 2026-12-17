@@ -7,8 +7,8 @@ a click, wheel tick, touch or pointer motion is the mouse, nothing is
 unattributed. Focus changes that come with a window opening or closing are
 not navigation.
 
-An app launch is an opened window. Its cause is the most recent arm: any bind
-press within KEYBIND_LAUNCH_S, or a launcher-menu bind within PANEL_LAUNCH_S
+An app launch is an opened window. Its cause is the most recent arm: an exec
+bind press within KEYBIND_LAUNCH_S, or a launcher-menu bind within PANEL_LAUNCH_S
 (the menu stays open while the user picks). An exec bind whose only effect is
 a focus change (launch-or-focus of a running app) is a launch too.
 
@@ -89,7 +89,7 @@ class NavAttribution:
         self._bind_at, self._bind_kinds = event.at, event.kinds
         if BindKind.PANEL in event.kinds:
             self._panel_arm = event.at
-        else:
+        elif BindKind.LAUNCH in event.kinds:
             self._keybind_arm = event.at
 
     def _pointer(self, event: PointerMoved) -> None:

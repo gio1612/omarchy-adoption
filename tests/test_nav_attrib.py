@@ -59,9 +59,14 @@ def test_focus_that_follows_a_window_opening_or_closing_is_not_navigation(window
     assert outcomes(PointerMoved(1.0), FocusChanged(1.1), window_event(1.101)) == []
 
 
-def test_a_window_opened_after_a_bind_is_a_keybind_launch():
-    assert outcomes(BindPressed(1.0, NAV), WindowOpened(2.5),
+def test_a_window_opened_after_a_launch_bind_is_a_keybind_launch():
+    assert outcomes(BindPressed(1.0, LAUNCH), WindowOpened(2.5),
                     FocusChanged(2.5)) == ["launch_keybind"]
+
+
+def test_a_window_opened_after_a_non_launch_bind_is_not_a_launch():
+    assert outcomes(BindPressed(1.0, NAV), WindowOpened(2.5),
+                    FocusChanged(2.5)) == []
 
 
 def test_a_window_opened_after_the_launcher_menu_is_a_panel_launch():
