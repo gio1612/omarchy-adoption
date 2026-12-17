@@ -32,8 +32,9 @@ from audit_log import AuditLog
 from evdev_reader import EvdevSource, scan_inputs
 from events import BindPressed, BurstClosed, ConfigReloaded, HyprEvent, InputEvent
 from hypr_ipc import HyprSocketClient
+from hyprctl import fetch_binds, keyboard_layout
 from key_counts import key_name
-from keybinds import BindKind, BindMatcher, fetch_binds
+from keybinds import BindKind, BindMatcher
 from modifiers import MOD_BITS
 from nav_attrib import NavAttribution
 from protocol import (
@@ -367,6 +368,7 @@ async def _cmd_history(daemon: Daemon, client: Client, days: int) -> dict:
 async def _cmd_key_heatmap(daemon: Daemon, client: Client, window: str,
                            device: str | None) -> dict:
     heatmap = await daemon._db(daemon.storage.key_heatmap, window, device)
+    heatmap["layout"] = await keyboard_layout(daemon.hypr_client.signature)
     for key in heatmap["keys"]:
         key["name"] = key_name(key["code"])
     # A keyboard plugged in but not yet typed on is still a filter to offer.

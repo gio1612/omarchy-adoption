@@ -7,10 +7,6 @@ binds no dispatcher can identify: the launcher menus and the cheatsheet.
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import json
-import os
 from enum import Enum
 
 from evdev import ecodes as e
@@ -97,46 +93,3 @@ class BindMatcher:
 
     def classify(self, code: int, modmask: int) -> frozenset[BindKind]:
         return self._table.get((modmask, code), _NONE)
-
-
-# A local IPC round-trip that normally answers in milliseconds. Bounded
-# anyway: a wedged hyprctl must not hold up a config reload forever.
-HYPRCTL_TIMEOUT_S = 5.0
-
-
-async def fetch_binds(signature: str | None = None,
-                      timeout_s: float = HYPRCTL_TIMEOUT_S) -> list:
-    """Runs `hyprctl binds -j` against the Hyprland instance `signature`
-    (default: the environment's) and returns the decoded bind list. Raises
-    OSError if hyprctl is missing or fails, TimeoutError if it hangs.
-
-    hyprctl reports a bad instance signature on stdout and exits 4; parsed
-    leniently that is "no binds", which would silently stop every keyboard
-    attribution. So the exit code and the JSON shape are both checked."""
-    env = dict(os.environ)
-    if signature:
-        env["HYPRLAND_INSTANCE_SIGNATURE"] = signature
-    proc = await asyncio.create_subprocess_exec(
-        "hyprctl", "binds", "-j", env=env,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-    try:
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
-        raise
-    text = stdout.decode("utf-8", errors="replace")
-    if proc.returncode != 0:
-        raise OSError(
-            f"hyprctl binds -j exited {proc.returncode}: {text.strip()[:120]!r}")
-    try:
-        binds = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise OSError(
-            f"hyprctl binds -j returned non-JSON output: {text.strip()[:120]!r}"
-        ) from exc
-    if not isinstance(binds, list):
-        raise OSError(
-            f"hyprctl binds -j returned {type(binds).__name__}, expected a list")
-    return binds

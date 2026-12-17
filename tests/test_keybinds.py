@@ -1,10 +1,6 @@
 """Which presses are Hyprland binds, and of what kind, from `hyprctl binds -j`."""
 
-import asyncio
-import json
-import os
 
-import keybinds
 import pytest
 from evdev import ecodes as e
 from keybinds import BindKind, BindMatcher
@@ -73,54 +69,3 @@ def test_mouse_submap_and_unmappable_binds_are_left_out():
         bind("RIGHT", modmask=None),
     ])
     assert len(matcher) == 0
-
-
-# --------------------------------------------------------------- fetching
-
-class _FakeProc:
-    """Stands in for the `hyprctl binds -j` subprocess."""
-
-    def __init__(self, stdout: bytes, returncode: int = 0):
-        self._stdout = stdout
-        self.returncode = returncode
-
-    async def communicate(self):
-        return self._stdout, b""
-
-
-def _hyprctl(monkeypatch, stdout: bytes, returncode: int = 0):
-    seen = {}
-
-    async def fake_exec(*args, **kwargs):
-        seen.update(kwargs.get("env") or {})
-        return _FakeProc(stdout, returncode)
-    monkeypatch.setattr(keybinds.asyncio, "create_subprocess_exec", fake_exec)
-    return seen
-
-
-@pytest.mark.parametrize("stdout, returncode, message", [
-    # hyprctl prints its connection error on stdout and exits 4.
-    (b"Couldn't connect to /run/user/1000/hypr/bogus/.socket.sock. (4)\n", 4, "exited 4"),
-    (b"not json at all", 0, "non-JSON"),
-    (b'{"not": "a list"}', 0, "expected a list"),
-])
-def test_a_failed_hyprctl_is_an_error_not_an_empty_bind_list(
-        monkeypatch, stdout, returncode, message):
-    _hyprctl(monkeypatch, stdout, returncode)
-    with pytest.raises(OSError, match=message):
-        asyncio.run(keybinds.fetch_binds())
-
-
-def test_fetch_returns_the_decoded_list(monkeypatch):
-    _hyprctl(monkeypatch, json.dumps([bind("LEFT")]).encode())
-    assert len(BindMatcher.from_binds(asyncio.run(keybinds.fetch_binds()))) == 1
-    _hyprctl(monkeypatch, b"[]")
-    assert asyncio.run(keybinds.fetch_binds()) == []
-
-
-def test_fetch_targets_the_given_hyprland_instance(monkeypatch):
-    seen = _hyprctl(monkeypatch, b"[]")
-    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "stale")
-    asyncio.run(keybinds.fetch_binds(signature="live"))
-    assert seen["HYPRLAND_INSTANCE_SIGNATURE"] == "live"
-    assert os.environ["HYPRLAND_INSTANCE_SIGNATURE"] == "stale"

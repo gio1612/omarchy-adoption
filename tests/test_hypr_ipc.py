@@ -5,7 +5,7 @@ import os
 
 import pytest
 from events import ConfigReloaded, FocusChanged, WindowClosed, WindowOpened
-from hypr_ipc import FocusTracker, HyprSocketClient, _newest_live_signature, socket2_path
+from hypr_ipc import FocusTracker, HyprSocketClient, socket2_path
 
 
 def _make_sig(base, name, has_socket=True):
@@ -18,16 +18,13 @@ def _make_sig(base, name, has_socket=True):
 
 # ------------------------------------------------------------- the socket
 
-def test_newest_live_signature_prefers_most_recent_socket(tmp_path):
+def test_without_a_signature_the_newest_live_instance_is_used(tmp_path, monkeypatch):
+    monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
     os.utime(os.path.join(_make_sig(tmp_path, "old_sig"), ".socket2.sock"), (1000, 1000))
     os.utime(os.path.join(_make_sig(tmp_path, "new_sig"), ".socket2.sock"), (2000, 2000))
     _make_sig(tmp_path, "empty_sig", has_socket=False)
-    assert _newest_live_signature(str(tmp_path)) == "new_sig"
-
-
-def test_newest_live_signature_with_nothing_to_find(tmp_path):
-    assert _newest_live_signature(str(tmp_path)) is None
-    assert _newest_live_signature(str(tmp_path / "no-such-dir")) is None
+    assert socket2_path(str(tmp_path)).endswith("/new_sig/.socket2.sock")
+    assert socket2_path(str(tmp_path / "no-such-dir")) is None
 
 
 def test_socket2_path_uses_the_named_instance(tmp_path, monkeypatch):

@@ -320,8 +320,10 @@ def test_a_failed_migration_leaves_the_v1_database_untouched(tmp_path, utc, monk
     path = v1_database(tmp_path / "t.db")
     before = sqlite3.connect(path).execute("SELECT COUNT(*) FROM typing_bursts").fetchone()
 
+    to_v2 = mod.MIGRATIONS[2]
+
     def half_done(conn):
-        mod._to_v2(conn)
+        to_v2(conn)
         raise RuntimeError("power cut")
     monkeypatch.setitem(mod.MIGRATIONS, 2, half_done)
     with pytest.raises(RuntimeError):

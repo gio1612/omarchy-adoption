@@ -89,3 +89,5 @@ no step.
 | 2b One parameter table (`enabled: "false"` no longer enables logging) | 8bbdbe2 | failing test first; pytest, ruff, smoke |
 | 2c One `ModifierState`, released on unplug and `SYN_DROPPED` | 4a093e3 | failing tests first; pytest, ruff, smoke |
 | 3 Nav model C, `BindMatcher`, one event sink, `AuditLog`, `scan_inputs` | 692130b | replay flipped (table above); pytest, ruff, smoke |
+| 4 `daily_counts`, migrations, keystroke-weighted WPM, protocol v2, 0.4.0 | 5215850 | v1 fixture from v1 code; live-DB copy (above); pytest, ruff, smoke, check-version |
+| 4b protocol.md: exact WPM definitions | a52abf5 | doc only |

@@ -28,6 +28,10 @@ def tracker(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+
+    async def layout(signature=None):   # hyprctl stands in for the real one
+        return "latam"
+    monkeypatch.setattr(mod, "keyboard_layout", layout)
     return mod.Daemon(db_path=str(tmp_path / "tracker.db"))
 
 
@@ -120,6 +124,7 @@ def test_key_heatmap_names_keys_and_carries_the_modifier_table(tracker):
     heatmap = result(tracker, "key_heatmap", window="week")
     assert heatmap["window"] == "week"
     assert heatmap["mod_bits"] == {"shift": 1, "ctrl": 2, "alt": 4, "altgr": 8, "super": 16}
+    assert heatmap["layout"] == "latam"
     assert heatmap["keys"] == [
         {"code": 16, "mods": 8, "count": 4, "name": "KEY_Q"},
         {"code": 30, "mods": 0, "count": 2, "name": "KEY_A"},
