@@ -42,7 +42,15 @@ from hypr_ipc import HyprSocketClient
 from key_counts import MOD_BITS, key_name
 from keybinds import NavComboMatcher, fetch_keybind_allowlists
 from nav_attrib import EpisodeCoalescer, NavAttributor
-from protocol import PROTOCOL_VERSION, dumps, event, parse_line, response
+from protocol import (
+    PROTOCOL_VERSION,
+    ProtocolError,
+    dumps,
+    event,
+    parse_line,
+    parse_request,
+    response,
+)
 from storage import Storage, StorageClosed
 
 DAEMON_VERSION = "0.3.0"
@@ -64,14 +72,6 @@ PRUNE_CHECK_INTERVAL_S = 3600.0
 
 # Max audit-log lines kept in memory for the panel's `get_log` view.
 AUDIT_LOG_LIMIT = 400
-
-# Cap on how many audit lines one `get_log` response carries. The panel polls
-# this while the Debug Audit view is open and rebuilds its list from the
-# answer; shipping the whole 400-line ring every poll is what made the shell
-# hitch, so the newest slice is the default and the client can ask for more.
-AUDIT_LOG_DEFAULT_LIMIT = 120
-
-VALID_WINDOWS = ("today", "week", "month", "all")
 
 # Ceiling on any single wait during shutdown. The systemd unit's
 # TimeoutStopSec is the outer bound; staying well inside it means we always
@@ -97,11 +97,6 @@ def runtime_socket_dir() -> str:
 
 def socket_path() -> str:
     return os.path.join(runtime_socket_dir(), "daemon.sock")
-
-
-def normalize_window(value) -> str:
-    window = str(value or "today").lower()
-    return window if window in VALID_WINDOWS else "today"
 
 
 class _Client:
@@ -357,28 +352,20 @@ class Daemon:
                 writer.close()
 
     async def _process_message(self, message: dict, client: _Client) -> None:
-        request_id = message.get("id")
-        command = str(message.get("command") or "")
-        handler = _COMMANDS.get(command)
-        if handler is None:
-            result = response(request_id, False, code="unknown_command",
-                              message=f"Unknown command: {command!r}")
-        else:
-            try:
-                payload = await handler(self, message, client)
-                result = response(request_id, True, payload)
-            except StorageClosed:
-                result = response(request_id, False, code="shutting_down",
-                                  message="Daemon is shutting down")
-            except (TypeError, ValueError) as exc:
-                result = response(request_id, False, code="invalid_value",
-                                  message=str(exc))
-            except Exception as exc:
-                # Any other failure is reported over the wire instead of
-                # tearing down the connection with a traceback.
-                log.exception("command %r failed", command)
-                result = response(request_id, False, code="internal_error",
-                                  message=f"{type(exc).__name__}: {exc}")
+        try:
+            request = parse_request(message)
+            payload = await _COMMANDS[request.command](self, client, **request.params)
+            result = response(request.id, True, payload)
+        except ProtocolError as exc:
+            result = response(message.get("id"), False, code=exc.code, message=str(exc))
+        except StorageClosed:
+            result = response(message.get("id"), False, code="shutting_down",
+                              message="Daemon is shutting down")
+        except Exception as exc:
+            # A handler bug costs one request, never the connection.
+            log.exception("command %r failed", message.get("command"))
+            result = response(message.get("id"), False, code="internal_error",
+                              message=f"{type(exc).__name__}: {exc}")
         await self._write(client.writer, (dumps(result) + "\n").encode("utf-8"))
 
     # ------------------------------------------------------------ lifecycle
@@ -494,16 +481,16 @@ class Daemon:
 
 # --------------------------------------------------------------- commands
 #
-# One coroutine per socket command. Each returns the `result` dict; errors
-# are raised and turned into a protocol error response by _process_message,
-# so no handler needs its own try/except.
+# One coroutine per socket command, called with the parameters
+# protocol.parse_request validated. Each returns the `result` dict; errors
+# are raised and turned into a protocol error response by _process_message.
 
-async def _cmd_hello(daemon: Daemon, message: dict, client: _Client) -> dict:
+async def _cmd_hello(daemon: Daemon, client: _Client) -> dict:
     return {"protocol": PROTOCOL_VERSION, "daemon_version": DAEMON_VERSION}
 
 
-async def _cmd_stats(daemon: Daemon, message: dict, client: _Client) -> dict:
-    client.window = normalize_window(message.get("window"))
+async def _cmd_stats(daemon: Daemon, client: _Client, window: str) -> dict:
+    client.window = window
     stats = await daemon._db(daemon.storage.get_stats, client.window)
     # tack the runtime flags onto the stats so the panel can render the
     # toggle's initial state and the input-access banner on connect, without
@@ -513,24 +500,17 @@ async def _cmd_stats(daemon: Daemon, message: dict, client: _Client) -> dict:
     return stats
 
 
-async def _cmd_records(daemon: Daemon, message: dict, client: _Client) -> dict:
+async def _cmd_records(daemon: Daemon, client: _Client) -> dict:
     return await daemon._db(daemon.storage.get_records)
 
 
-async def _cmd_history(daemon: Daemon, message: dict, client: _Client) -> dict:
-    try:
-        days = int(message.get("days", 14))
-    except (TypeError, ValueError):
-        days = 14
+async def _cmd_history(daemon: Daemon, client: _Client, days: int) -> dict:
     return await daemon._db(daemon.storage.get_daily_history, days)
 
 
-async def _cmd_key_heatmap(daemon: Daemon, message: dict, client: _Client) -> dict:
-    device = message.get("device")
-    if device is not None and not isinstance(device, str):
-        raise ValueError(f"device must be a string, got {device!r}")
-    heatmap = await daemon._db(daemon.storage.get_key_heatmap,
-                               normalize_window(message.get("window")), device)
+async def _cmd_key_heatmap(daemon: Daemon, client: _Client, window: str,
+                           device: str | None) -> dict:
+    heatmap = await daemon._db(daemon.storage.get_key_heatmap, window, device)
     for key in heatmap["keys"]:
         key["name"] = key_name(key["code"])
     # A keyboard plugged in but not yet typed on in this window is still a
@@ -543,12 +523,7 @@ async def _cmd_key_heatmap(daemon: Daemon, message: dict, client: _Client) -> di
     return heatmap
 
 
-async def _cmd_get_log(daemon: Daemon, message: dict, client: _Client) -> dict:
-    try:
-        limit = int(message.get("limit", AUDIT_LOG_DEFAULT_LIMIT))
-    except (TypeError, ValueError):
-        limit = AUDIT_LOG_DEFAULT_LIMIT
-    limit = max(1, min(limit, AUDIT_LOG_LIMIT))
+async def _cmd_get_log(daemon: Daemon, client: _Client, limit: int) -> dict:
     ring = daemon._log_ring
     return {
         "logging_enabled": daemon._log_enabled,
@@ -557,8 +532,7 @@ async def _cmd_get_log(daemon: Daemon, message: dict, client: _Client) -> dict:
     }
 
 
-async def _cmd_set_logging(daemon: Daemon, message: dict, client: _Client) -> dict:
-    enabled = bool(message.get("enabled", False))
+async def _cmd_set_logging(daemon: Daemon, client: _Client, enabled: bool) -> dict:
     daemon._log_enabled = enabled
     await daemon._db(daemon.storage.set_logging_enabled, enabled)
     daemon.evdev_source.logging_enabled = enabled
@@ -567,15 +541,13 @@ async def _cmd_set_logging(daemon: Daemon, message: dict, client: _Client) -> di
     return {"logging_enabled": daemon._log_enabled}
 
 
-async def _cmd_set_mouse_weight(daemon: Daemon, message: dict, client: _Client) -> dict:
-    weight = await daemon._db(daemon.storage.set_mouse_weight, message.get("value"))
+async def _cmd_set_mouse_weight(daemon: Daemon, client: _Client, value: float) -> dict:
+    weight = await daemon._db(daemon.storage.set_mouse_weight, value)
     await daemon._push_stats_update()  # widgets re-render the split
     return {"mouse_weight": weight}
 
 
-_Handler = Callable[[Daemon, dict, _Client], Awaitable[dict]]
-
-_COMMANDS: dict[str, _Handler] = {
+_COMMANDS: dict[str, Callable[..., Awaitable[dict]]] = {
     "hello": _cmd_hello,
     "stats": _cmd_stats,
     "records": _cmd_records,

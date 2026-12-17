@@ -73,7 +73,7 @@ def test_unknown_command_is_an_error_not_a_crash(tracker):
     assert reply["error"]["code"] == "unknown_command"
 
 
-def test_stats_accepts_every_window_and_falls_back_to_today(tracker):
+def test_stats_accepts_every_window_and_rejects_others(tracker):
     writer = FakeWriter()
 
     async def scenario():
@@ -81,7 +81,7 @@ def test_stats_accepts_every_window_and_falls_back_to_today(tracker):
             reply = await _request(tracker, writer, "stats", window=window)
             assert reply["result"]["window"] == window
         reply = await _request(tracker, writer, "stats", window="banana")
-        assert reply["result"]["window"] == "today"
+        assert reply["error"]["code"] == "invalid_value"
 
     asyncio.run(scenario())
 
@@ -99,10 +99,10 @@ def test_set_mouse_weight_rejects_non_numeric_without_dying(tracker):
     assert reply["error"]["code"] == "invalid_value"
 
 
-def test_set_mouse_weight_clamps(tracker):
+def test_set_mouse_weight_rejects_out_of_range(tracker):
     writer = FakeWriter()
     reply = asyncio.run(_request(tracker, writer, "set_mouse_weight", value=99))
-    assert reply["result"]["mouse_weight"] == 10.0
+    assert reply["error"]["code"] == "invalid_value"
 
 
 # ------------------------------------------------------------- key heatmap
@@ -127,7 +127,7 @@ def test_key_heatmap_names_keys_and_carries_the_modifier_table(tracker):
     assert result["total"] == 7
 
     reply = asyncio.run(_request(tracker, writer, "key_heatmap", device="Laptop"))
-    assert reply["result"]["window"] == "today"
+    assert reply["result"]["window"] == "all"
     assert reply["result"]["device"] == "Laptop"
     assert reply["result"]["total"] == 1
     assert len(reply["result"]["devices"]) == 2
@@ -180,22 +180,28 @@ def test_get_log_returns_only_the_newest_slice(tracker):
     reply = asyncio.run(_request(tracker, writer, "get_log"))
     result = reply["result"]
     assert result["total"] == 400
-    assert len(result["lines"]) == mod.AUDIT_LOG_DEFAULT_LIMIT
+    assert len(result["lines"]) == 120
     assert result["lines"][-1] == "line-399"
 
 
 def test_get_log_limit_is_bounded(tracker):
-    for i in range(500):
-        tracker._on_audit_log(f"line-{i}")
     writer = FakeWriter()
     reply = asyncio.run(_request(tracker, writer, "get_log", limit=10_000))
-    assert len(reply["result"]["lines"]) == mod.AUDIT_LOG_LIMIT
+    assert reply["error"]["code"] == "invalid_value"
 
 
 def test_audit_ring_stays_bounded(tracker):
     for i in range(mod.AUDIT_LOG_LIMIT * 3):
         tracker._on_audit_log(f"line-{i}")
     assert len(tracker._log_ring) == mod.AUDIT_LOG_LIMIT
+
+
+def test_a_string_false_does_not_turn_logging_on(tracker):
+    writer = FakeWriter()
+    reply = asyncio.run(_request(tracker, writer, "set_logging", enabled="false"))
+    assert reply["error"]["code"] == "invalid_value"
+    reply = asyncio.run(_request(tracker, writer, "get_log"))
+    assert reply["result"]["logging_enabled"] is False
 
 
 def test_disabling_logging_clears_the_ring(tracker):
@@ -247,12 +253,6 @@ def test_storage_close_is_idempotent(tracker):
     tracker.storage.close()
     tracker.storage.close()
     assert tracker.storage.closed is True
-
-
-def test_normalize_window():
-    assert mod.normalize_window(None) == "today"
-    assert mod.normalize_window("WEEK") == "week"
-    assert mod.normalize_window(123) == "today"
 
 
 # ------------------------------------------------------------- input access
