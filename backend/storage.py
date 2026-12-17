@@ -145,12 +145,16 @@ SCHEMA_VERSION = max(MIGRATIONS)
 def migrate(conn: sqlite3.Connection) -> int:
     """Brings the schema to SCHEMA_VERSION, one transaction per step, and
     returns how many steps ran. Safe to repeat: a step that fails rolls
-    back whole, and a step that committed is never run again."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    back whole, and a step that committed is never run again, even by a
+    second process opening the database at the same moment (the version is
+    read under the write lock)."""
     ran = 0
-    for target in sorted(t for t in MIGRATIONS if t > version):
+    for target in sorted(MIGRATIONS):
         conn.execute("BEGIN IMMEDIATE")
         try:
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= target:
+                conn.execute("COMMIT")
+                continue
             MIGRATIONS[target](conn)
             conn.execute(f"PRAGMA user_version = {target}")
             conn.execute("COMMIT")

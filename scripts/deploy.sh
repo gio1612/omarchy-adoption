@@ -1,127 +1,93 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# Deploy.sh -- push local dev-repo changes out to the running Omarchy setup.
+# Pushes this checkout out to the running Omarchy setup. This project has
+# three copies (see AGENTS.md), and edits here reach neither of the others
+# on their own:
 #
-# This project has THREE copies, so edits in the dev repo don't reach the
-# running plugin on their own. This script makes the whole loop one command:
+#   1. this checkout                              edit + test here
+#   2. ~/.config/omarchy/plugins/<id>             the shell loads the widget here
+#   3. ~/.local/lib/omarchy-adoption-tracker      the systemd service runs here
 #
-#   1. dev repo            /home/.../omarchy-adoption   (edit + test here)
-#   2. plugin dir          ~/.config/omarchy/plugins/<id>
-#                          (where the Omarchy shell loads the QML/widget from)
-#   3. daemon runtime      ~/.local/lib/<slug>
-#                          (the copy the systemd service actually runs)
+# Copy 2 gets the QML, JS, JSON and backend files, with files this checkout
+# no longer has removed. Copy 3, the venv and the unit are updated by
+# `scripts/setup.sh --update`, which restarts the service when it is enabled.
+# Then the shell rescans its plugins.
 #
-# It syncs changed source files from the dev repo (this checkout) out to the
-# plugin dir and the daemon runtime, then restarts the daemon service and
-# reloads the shell so the running bar picks up the new widget code.
-#
-# Usage:
-#   bash scripts/deploy.sh            # deploy + restart daemon + reload shell
-#   bash scripts/deploy.sh --no-shell # deploy + restart daemon, skip shell reload
-#   bash scripts/deploy.sh --dry-run  # show what would be copied, change nothing
-#
-# Requires the plugin to be installed at the standard Omarchy plugin path and
-# the daemon to have been set up by scripts/setup.sh. Both are skipped (with
-# a warning) if they're absent, so the script is safe to run from a fresh
-# checkout before install.
+#   bash scripts/deploy.sh            # deploy, restart the daemon, reload the shell
+#   bash scripts/deploy.sh --no-shell # skip the shell reload
+#   bash scripts/deploy.sh --dry-run  # say what would happen, change nothing
 # ---------------------------------------------------------------------------
 set -euo pipefail
+shopt -s nullglob
 
-SOURCE_ROOT=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-ID=$(python3 -c "import json,sys; print(json.load(open('$SOURCE_ROOT/manifest.json'))['id'])" 2>/dev/null || echo "io.github.gio1612.omarchy-adoption")
-SLUG="omarchy-adoption-tracker"
+source_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+id=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['id'])" \
+       "$source_root/manifest.json")
+slug="omarchy-adoption-tracker"
+plugin_dir="${OMARCHY_PLUGIN_DIR:-$HOME/.config/omarchy/plugins/$id}"
+unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$slug.service"
 
-PLUGIN_DIR="${OMARCHY_PLUGIN_DIR:-$HOME/.config/omarchy/plugins/$ID}"
-LIB_DIR="${OMARCHY_DAEMON_LIB_DIR:-$HOME/.local/lib/$SLUG}"
-
-SHELL_RELOAD=true
-DRY_RUN=false
+shell_reload=true
+dry_run=false
 for arg in "$@"; do
   case "$arg" in
-    --no-shell) SHELL_RELOAD=false ;;
-    --dry-run)  DRY_RUN=true ;;
-    *) echo "deploy.sh: unknown argument: $arg" >&2; exit 1 ;;
+    --no-shell) shell_reload=false ;;
+    --dry-run)  dry_run=true ;;
+    *) echo "deploy.sh: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
-PLUGIN_OK=false
-LIB_OK=false
-
-# --- Root QML/JS/manifest -> plugin dir -------------------------------------
-if [[ -d "$PLUGIN_DIR" ]]; then
-  PLUGIN_OK=true
-  files=$(cd "$SOURCE_ROOT" && ls -1 *.qml *.js *.json 2>/dev/null || true)
-
-  if $DRY_RUN; then
-    echo "[dry-run] would copy root sources: ${files//$'\n'/ }"
+run() {
+  if $dry_run; then
+    echo "[dry-run] $*"
   else
-    # `ls` above already expanded the globs; re-globbing here with nullglob
-    # off would have copied a literal "*.qml" if a pattern matched nothing.
-    while IFS= read -r f; do
-      [[ -z "$f" ]] && continue
-      install -m 644 -- "$SOURCE_ROOT/$f" "$PLUGIN_DIR/$f"
-    done <<< "$files"
-    echo "deploy: synced root sources -> $PLUGIN_DIR"
+    "$@"
   fi
+}
 
-  # backend/*.py -> plugin dir backend/
-  if $DRY_RUN; then
-    echo "[dry-run] would copy backend/*.py -> $PLUGIN_DIR/backend/"
-  else
-    install -d -m 700 -- "$PLUGIN_DIR/backend"
-    for f in "$SOURCE_ROOT"/backend/*.py; do
-      install -m 644 -- "$f" "$PLUGIN_DIR/backend/$(basename "$f")"
-    done
-    echo "deploy: synced backend -> $PLUGIN_DIR/backend/"
-  fi
+# Makes `dest` hold exactly the files of `src` that match `pattern`.
+mirror() {
+  local src=$1 dest=$2 pattern=$3 f
+  run install -d -m 755 -- "$dest"
+  for f in "$src"/$pattern; do
+    run install -m 644 -- "$f" "$dest/"
+  done
+  for f in "$dest"/$pattern; do
+    [[ -e "$src/${f##*/}" ]] || run rm -f -- "$f"
+  done
+}
+
+missing=()
+
+if [[ -d $plugin_dir ]]; then
+  mirror "$source_root" "$plugin_dir" '*.qml'
+  mirror "$source_root" "$plugin_dir" '*.js'
+  mirror "$source_root/backend" "$plugin_dir/backend" '*.py'
+  mirror "$source_root/scripts" "$plugin_dir/scripts" '*.sh'
+  mirror "$source_root/systemd" "$plugin_dir/systemd" '*.service'
+  run install -m 644 -- "$source_root/manifest.json" "$plugin_dir/"
+  run install -m 644 -- "$source_root/backend/requirements.txt" "$plugin_dir/backend/"
+  echo "deploy: synced the widget, backend and install scripts -> $plugin_dir"
+else
+  missing+=("plugin dir $plugin_dir (omarchy plugin add)")
 fi
 
-# --- backend/*.py -> daemon runtime ------------------------------------------
-if [[ -d "$LIB_DIR" ]]; then
-  LIB_OK=true
-  if $DRY_RUN; then
-    echo "[dry-run] would copy backend/*.py -> $LIB_DIR"
-  else
-    for f in "$SOURCE_ROOT"/backend/*.py; do
-      install -m 644 -- "$f" "$LIB_DIR/$(basename "$f")"
-    done
-    chmod 755 -- "$LIB_DIR/daemon.py" 2>/dev/null || true
-    echo "deploy: synced backend -> $LIB_DIR (daemon runtime)"
-  fi
+if [[ -f $unit_file ]]; then
+  run bash "$source_root/scripts/setup.sh" --update
+else
+  missing+=("daemon service $unit_file (bash scripts/setup.sh)")
 fi
 
-if $DRY_RUN; then
-  echo "[dry-run] plugin dir : $PLUGIN_DIR"
-  echo "[dry-run] daemon lib : $LIB_DIR"
-  echo "[dry-run] source     : $SOURCE_ROOT"
-fi
-
-# --- restart the daemon service ----------------------------------------------
-if ! $DRY_RUN; then
-  if systemctl --user is-active --quiet "$SLUG.service" 2>/dev/null; then
-    systemctl --user restart "$SLUG.service"
-    echo "deploy: restarted $SLUG.service"
-  else
-    echo "deploy: $SLUG.service not running -- skipping restart (run scripts/setup.sh to install)"
-  fi
-fi
-
-# --- reload the Omarchy shell so the bar picks up the new widget code --------
-if $SHELL_RELOAD && ! $DRY_RUN; then
+if $shell_reload; then
   if command -v omarchy-shell >/dev/null 2>&1; then
-    omarchy-shell shell rescanPlugins || true
-    echo "deploy: reloaded Omarchy shell (rescanPlugins)"
+    run omarchy-shell shell rescanPlugins || true
+    echo "deploy: asked the Omarchy shell to rescan plugins"
   else
-    echo "deploy: omarchy-shell not found -- skipped shell reload"
+    echo "deploy: omarchy-shell not found -- skipped the shell reload"
   fi
 fi
 
-if $DRY_RUN; then
-  echo "[dry-run] no changes were made."
-fi
-
-if ! $PLUGIN_OK || ! $LIB_OK; then
-  echo "deploy: WARNING -- missing target(s), not fully deployed:" >&2
-  ! $PLUGIN_OK && echo "  - plugin dir: $PLUGIN_DIR (run scripts/setup.sh or install the plugin first)" >&2
-  ! $LIB_OK && echo "  - daemon lib: $LIB_DIR (run scripts/setup.sh to install)" >&2
+if (( ${#missing[@]} > 0 )); then
+  echo "deploy: not installed, so not deployed:" >&2
+  printf '  - %s\n' "${missing[@]}" >&2
 fi

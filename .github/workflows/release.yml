@@ -5,18 +5,15 @@ name: Release
 # notes, not an artifact. What matters is that the tagged commit is one CI
 # already proved good, and that its version numbers agree.
 #
-#   git tag -a v0.3.0 -m "..." && git push origin v0.3.0
+#   git tag -a v0.4.0 -m "..." && git push origin v0.4.0
 #
 # Tag and manifest.json must match, or `verify` fails before anything ships.
+# Only a tag push triggers it, so CI and the release both run on the tagged
+# commit. To publish again, re-run the tag's workflow run.
 
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing tag to (re)publish, e.g. v0.3.0"
-        required: true
 
 permissions:
   contents: read
@@ -43,8 +40,9 @@ jobs:
 
       - id: resolve
         name: Resolve tag
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 

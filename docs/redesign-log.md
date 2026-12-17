@@ -91,3 +91,4 @@ no step.
 | 3 Nav model C, `BindMatcher`, one event sink, `AuditLog`, `scan_inputs` | 692130b | replay flipped (table above); pytest, ruff, smoke |
 | 4 `daily_counts`, migrations, keystroke-weighted WPM, protocol v2, 0.4.0 | 5215850 | v1 fixture from v1 code; live-DB copy (above); pytest, ruff, smoke, check-version |
 | 4b protocol.md: exact WPM definitions | a52abf5 | doc only |
+| 5 `layout` in `key_heatmap`, `hyprctl.py`, SLF lint on tests and tools | ffd78d9 | pytest, ruff, smoke |

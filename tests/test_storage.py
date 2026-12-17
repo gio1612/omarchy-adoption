@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import threading
 import time
 from datetime import date, timedelta
 
@@ -336,6 +337,27 @@ def test_a_failed_migration_leaves_the_v1_database_untouched(tmp_path, utc, monk
     monkeypatch.undo()
     Storage(path).close()
     assert dump(path)["version"] == 2
+
+
+def test_two_processes_opening_a_v1_database_at_once_migrate_it_once(tmp_path, utc):
+    """setup.sh's self-test opens the database while the service starts."""
+    path = v1_database(tmp_path / "t.db")
+    reference = v1_database(tmp_path / "ref.db")
+    Storage(reference).close()
+    errors = []
+
+    def open_and_close():
+        try:
+            Storage(path).close()
+        except Exception as exc:  # noqa: BLE001 -- collected for the assert
+            errors.append(exc)
+    threads = [threading.Thread(target=open_and_close) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert dump(path) == dump(reference)
 
 
 def test_a_new_database_starts_at_the_current_schema(tmp_path):

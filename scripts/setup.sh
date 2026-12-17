@@ -1,56 +1,99 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# Manual, one-time install step for the Omarchy Adoption Tracker daemon.
-#
-# The Omarchy plugin installer never runs plugin code, install hooks, or sudo,
-# so nothing here happens automatically when you `omarchy plugin add` or enable
-# this plugin. Run it yourself, once:
+# Installs or updates the Omarchy Adoption Tracker daemon. Run it yourself:
+# the Omarchy plugin installer never runs plugin code, hooks or sudo.
 #
 #   bash ~/.config/omarchy/plugins/io.github.gio1612.omarchy-adoption/scripts/setup.sh
 #
 #   --check    verify prerequisites and exit; changes nothing
 #   --force    recreate the venv from scratch
+#   --update   install the code, venv and unit, then restart the service if
+#              it is enabled; no prerequisite checks (scripts/deploy.sh)
 #
-# What it touches -- and nothing else:
-#   ~/.local/lib/omarchy-adoption-tracker/     daemon code
-#   ~/.local/share/omarchy-adoption-tracker/   venv + SQLite database
-#   ~/.config/systemd/user/                    the user service unit
-#
-# It deliberately does NOT edit your Hyprland config. SUPER+K is detected from
-# the raw keyboard stream via evdev, matched against the allowlist the daemon
-# reads out of `hyprctl binds -j`, so ~/.config/hypr/ stays exactly as you left
-# it. (Earlier versions of this script edited bindings.lua to remove a legacy
-# tracking block; that is gone. If you are upgrading from such an install, see
-# "Upgrading" in the README for the one-line manual cleanup.)
+# Safe to re-run: every step makes the installed copy match this checkout.
+# What it touches, and nothing else:
+#   ~/.local/lib/omarchy-adoption-tracker/       daemon code (stale modules removed)
+#   $XDG_DATA_HOME/omarchy-adoption-tracker/     venv + SQLite database
+#   ~/.config/systemd/user/                      the user service unit
+# It never edits ~/.config/hypr/ or any other application's configuration.
 # ---------------------------------------------------------------------------
 set -euo pipefail
+shopt -s nullglob
 
 source_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 slug="omarchy-adoption-tracker"
 
 check_only=false
 force_venv=false
+update_only=false
 for arg in "$@"; do
   case "$arg" in
     --check) check_only=true ;;
     --force) force_venv=true ;;
-    -h|--help) sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --update) update_only=true ;;
+    -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "setup.sh: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
 lib_dir="$HOME/.local/lib/$slug"
-data_dir="$HOME/.local/share/$slug"
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+data_dir="$data_home/$slug"
 venv_dir="$data_dir/venv"
-unit_dir="$HOME/.config/systemd/user"
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 unit_file="$unit_dir/$slug.service"
+
+# Makes the installed daemon match this checkout. Idempotent.
+install_daemon() {
+  install -d -m 700 -- "$lib_dir" "$data_dir" "$unit_dir"
+
+  local f
+  for f in "$source_root"/backend/*.py; do
+    install -m 644 -- "$f" "$lib_dir/"
+  done
+  for f in "$lib_dir"/*.py; do
+    [[ -e "$source_root/backend/${f##*/}" ]] || rm -f -- "$f"
+  done
+  chmod 755 -- "$lib_dir/daemon.py"
+
+  if $force_venv; then
+    rm -rf -- "$venv_dir"
+  fi
+  if [[ ! -x $venv_dir/bin/python ]]; then
+    python3 -m venv "$venv_dir"
+  fi
+  # Reinstalled only when the requirements changed, so a re-run is offline.
+  if ! cmp -s "$source_root/backend/requirements.txt" "$venv_dir/requirements.txt"; then
+    "$venv_dir/bin/pip" install --quiet --upgrade pip
+    "$venv_dir/bin/pip" install --quiet -r "$source_root/backend/requirements.txt"
+    install -m 644 -- "$source_root/backend/requirements.txt" "$venv_dir/requirements.txt"
+  fi
+
+  sed -e "s|@PYTHON@|$venv_dir/bin/python|" -e "s|@LIB_DIR@|$lib_dir|" \
+      -e "s|@DATA_HOME@|$data_home|" -e "s|@DATA_DIR@|$data_dir|" \
+      "$source_root/systemd/$slug.service" > "$unit_file.new"
+  chmod 644 -- "$unit_file.new"
+  mv -f -- "$unit_file.new" "$unit_file"
+  systemctl --user daemon-reload
+}
+
+if $update_only; then
+  install_daemon
+  if systemctl --user is-enabled --quiet "$slug.service" 2>/dev/null; then
+    systemctl --user restart "$slug.service"
+    echo "setup.sh: updated and restarted $slug.service"
+  else
+    echo "setup.sh: updated; $slug.service is not enabled (run setup.sh without --update)"
+  fi
+  exit 0
+fi
 
 problems=0
 note_problem() { echo "setup.sh: $*" >&2; problems=$((problems + 1)); }
 
 # --- prerequisites -----------------------------------------------------------
 
-for cmd in python3 systemctl install; do
+for cmd in python3 systemctl install cmp; do
   command -v "$cmd" >/dev/null 2>&1 || note_problem "required command is missing: $cmd"
 done
 
@@ -58,14 +101,10 @@ if ! python3 -c 'import venv' >/dev/null 2>&1; then
   note_problem "python3 is missing the 'venv' module (install python-virtualenv / python3-venv)"
 fi
 
-# Reading /dev/input/event* needs group membership, never root or setuid.
-#
-# Two separate facts, and conflating them is genuinely confusing:
-#   * the group DATABASE   -- `id -nG "$USER"`, what usermod edits
-#   * this SESSION's creds -- `id -nG`, stamped at login and never refreshed
-# `usermod -aG input` updates the first immediately and the second not at all,
-# so a user who has "already done it" still measures nothing until they log
-# out and back in. Report those two states differently.
+# Reading /dev/input/event* needs the `input` group, never root or setuid.
+# The group database (`id -nG "$USER"`, what usermod edits) and this login
+# session's credentials (`id -nG`, stamped at login) are different facts:
+# after `usermod -aG input` nothing running can read input until a re-login.
 in_group_db=false
 in_session=false
 id -nG "$USER" 2>/dev/null | tr ' ' '\n' | grep -qx input && in_group_db=true
@@ -82,7 +121,6 @@ elif ! $in_session; then
   Log out and back in (or reboot), then re-run this script."
 fi
 
-# A user service needs a running `systemd --user` instance.
 if ! systemctl --user show-environment >/dev/null 2>&1; then
   note_problem "no systemd --user session is available; cannot install the daemon service"
 fi
@@ -103,26 +141,10 @@ fi
 
 # --- install -----------------------------------------------------------------
 
-install -d -m 700 -- "$lib_dir" "$data_dir" "$unit_dir"
-
-install -m 644 -- "$source_root"/backend/*.py "$lib_dir/"
-chmod 755 -- "$lib_dir/daemon.py"
-
-if $force_venv; then
-  rm -rf -- "$venv_dir"
-fi
-if [[ ! -x $venv_dir/bin/python ]]; then
-  python3 -m venv "$venv_dir"
-fi
-"$venv_dir/bin/pip" install --quiet --upgrade pip
-"$venv_dir/bin/pip" install --quiet -r "$source_root/backend/requirements.txt"
-
-sed "s|ExecStart=.*|ExecStart=$venv_dir/bin/python $lib_dir/daemon.py|" \
-  "$source_root/systemd/$slug.service" > "$unit_file"
-chmod 644 -- "$unit_file"
-
-systemctl --user daemon-reload
-systemctl --user enable --now "$slug.service"
+install_daemon
+systemctl --user enable "$slug.service"
+# restart, not start: a re-run must replace a daemon running older code.
+systemctl --user restart "$slug.service"
 
 # --- verify ------------------------------------------------------------------
 

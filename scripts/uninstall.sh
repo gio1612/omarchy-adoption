@@ -22,8 +22,8 @@ for arg in "$@"; do
 done
 
 lib_dir="$HOME/.local/lib/$slug"
-data_dir="$HOME/.local/share/$slug"
-unit_file="$HOME/.config/systemd/user/$slug.service"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/$slug"
+unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$slug.service"
 
 if systemctl --user is-active --quiet "$slug.service" 2>/dev/null; then
   systemctl --user stop "$slug.service"
