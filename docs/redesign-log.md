@@ -1,0 +1,35 @@
+# Redesign decision log (December 2026)
+
+Goal: every number the tracker shows tells the truth, and the code is simpler
+to change. One row per decision or landed unit, newest last.
+
+## Evidence that started it
+
+Measured 2026-12-17 on the live daemon:
+
+- The nav split read 29% keyboard (282/959). In the same window the key counts held
+  215 presses of navigation binds against 73 "mouse" episodes, so the real share was
+  at least 75%.
+- 65% of nav episodes were window-title changes: Hyprland emits `activewindow` and
+  `activewindowv2` with an unchanged address when the focused window retitles.
+- Special-workspace toggles (SUPER+S, SUPER+grave) emit no workspace event and were
+  never attributed to the keyboard. With `follow_mouse=1`, hover focus changes were
+  never attributed to the mouse.
+- The nav allowlist came from a regex over bind descriptions and had broken three times.
+
+## Decisions
+
+| # | Decision | Why | Decided by |
+|---|---|---|---|
+| 1 | Nav episode = a real change of focused window address, workspace, special workspace or monitor. Title-only events are ignored; open/close episodes are not navigation. | The old premise counted noise as navigation. | audit |
+| 2 | Cause = most recent input within 0.4 s: any Hyprland bind press → keyboard; click, wheel, tap or pointer motion → mouse; none → unattributed (shown, not in the share). | Symmetric: both sides count effects. No description regex. | audit |
+| 3 | Pointer motion may explain a real focus change. It is never counted as activity on its own. | `follow_mouse=1` makes hover the main mouse navigation. | user |
+| 4 | Nav and launch history before the new model is hidden via `meta.nav_model_since`, not deleted. | It is contaminated and not recoverable; hiding is reversible. | user |
+| 5 | `typing_bursts` becomes daily aggregates; the raw table and the retention subsystem go. | Fewer timestamps stored, one storage shape. | user |
+| 6 | Protocol v2 (`docs/protocol.md`) replaces v1 with no compatibility path. | Daemon and panel always deploy together. | lead |
+| 7 | Deploy automatically when every check is green, then verify live. | | user |
+
+## Units landed
+
+| Unit | Commit | Check |
+|---|---|---|
