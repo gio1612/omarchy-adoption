@@ -533,6 +533,12 @@ async def _cmd_key_heatmap(daemon: Daemon, message: dict, client: _Client) -> di
                                normalize_window(message.get("window")), device)
     for key in heatmap["keys"]:
         key["name"] = key_name(key["code"])
+    # A keyboard plugged in but not yet typed on in this window is still a
+    # filter the user wants to pick, so it is listed with 0 presses.
+    seen = {d["name"] for d in heatmap["devices"]}
+    heatmap["devices"].extend(
+        {"name": name, "count": 0}
+        for name in sorted(daemon.evdev_source.keyboard_labels() - seen))
     heatmap["mod_bits"] = MOD_BITS
     return heatmap
 

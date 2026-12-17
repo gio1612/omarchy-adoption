@@ -133,6 +133,24 @@ def test_key_heatmap_names_keys_and_carries_the_modifier_table(tracker):
     assert len(reply["result"]["devices"]) == 2
 
 
+def test_key_heatmap_lists_plugged_in_keyboards_not_yet_typed_on(tracker):
+    tracker.storage.queue_key_counts({("Keychron K3 Pro Keyboard", 30, 0): 3})
+    tracker.storage.flush()
+    source = tracker.evdev_source
+    source._keyboards.update({"/dev/input/event5", "/dev/input/event9"})
+    source._device_labels.update({"/dev/input/event5": "Keychron K3 Pro Keyboard",
+                                  "/dev/input/event9": "DH747 W Corne"})
+    writer = FakeWriter()
+
+    reply = asyncio.run(_request(tracker, writer, "key_heatmap"))
+
+    assert reply["result"]["devices"] == [
+        {"name": "Keychron K3 Pro Keyboard", "count": 3},
+        {"name": "DH747 W Corne", "count": 0},
+    ]
+    assert reply["result"]["total"] == 3
+
+
 def test_key_heatmap_does_not_change_the_pushed_stats_window(tracker):
     writer = FakeWriter()
 

@@ -60,7 +60,7 @@ Column {
 
   Dropdown {
     width: parent.width
-    visible: root.deviceOptions.length > 2 || root.device !== ""
+    visible: root.deviceOptions.length > 1
     showLabel: false
     options: root.deviceOptions
     value: root.device

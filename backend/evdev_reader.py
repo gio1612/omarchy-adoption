@@ -293,6 +293,11 @@ class EvdevSource:
             "keyboards": len(self._keyboards),
         }
 
+    def keyboard_labels(self) -> set[str]:
+        """Labels of the keyboards plugged in right now, pressed or not."""
+        return {self._device_labels[path] for path in self._keyboards
+                if path in self._device_labels}
+
     def register_trackpad(self, path: str,
                           resolution: tuple[int, int] = (0, 0)) -> TrackpadScrollDetector:
         """Marks `path` as a multitouch trackpad so its ABS_MT stream feeds a
