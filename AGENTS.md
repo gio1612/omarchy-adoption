@@ -37,6 +37,7 @@ Front end (QML, loaded by the Omarchy shell):
 | `SplitBar.qml` | two-segment A-vs-B percentage bar (nav split, app launches) |
 | `Sparkline.qml` | WPM trend canvas |
 | `TrendBars.qml` | per-day keyboard-share bars |
+| `KeyHeatmap.qml` | per-key heatmap: board drawn from `StatsFormat.js`'s layout table, modifier chips, keyboard selector, top 10 |
 | `RecordsList.qml` | "Best of the best" cards |
 | `AuditLogSection.qml` | Debug Audit toggle + virtualized log tail |
 | `StatsFormat.js` | pure formatting/derivation helpers, shared by all of the above |

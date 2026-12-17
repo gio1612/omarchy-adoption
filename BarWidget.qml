@@ -65,11 +65,22 @@ BarWidget {
   // Records and history only change on a day boundary and are only ever
   // shown in the panel, so they are fetched when it opens rather than kept
   // live. The audit log is the panel's own timer's job: it fires on start.
-  onWindowKeyChanged: backend.requestStats(windowKey)
+  // The key heatmap is a window-long aggregate too: fetched on open and when
+  // its window or keyboard changes, never on a stats push.
+  onWindowKeyChanged: {
+    backend.requestStats(windowKey)
+    if (opened) requestKeyHeatmap()
+  }
   onOpenedChanged: if (opened) {
     backend.requestRecords()
     backend.requestHistory(14)
+    requestKeyHeatmap()
   }
+  onKeyDeviceChanged: if (opened) requestKeyHeatmap()
+
+  // Keyboard the heatmap is filtered to, "" for all of them.
+  property string keyDevice: ""
+  function requestKeyHeatmap() { backend.requestKeyHeatmap(root.windowKey, root.keyDevice) }
 
   // Matches the daemon's own default `get_log` slice.
   readonly property int auditLogLimit: 120
@@ -128,6 +139,9 @@ BarWidget {
         loggingEnabled: root.loggingEnabled
         logLines: root.logLines
         logTotal: root.logTotal
+        keyHeatmap: backend.lastKeyHeatmap
+        keyDevice: root.keyDevice
+        onKeyDeviceSelected: function(device) { root.keyDevice = device }
         onToggleLogging: backend.setLogging(!root.loggingEnabled)
         onRefreshLog: backend.requestLog(root.auditLogLimit)
       }

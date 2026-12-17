@@ -230,3 +230,191 @@ function formatAppLaunchTrendCaption(trend) {
   if (trend.direction === "down") return "↓ leaning on shortcuts less (" + o + "% → " + r + "%)"
   return "steady (~" + r + "% via shortcut)"
 }
+
+// ---------------------------------------------------------------- key heatmap
+
+// The board the heatmap draws: a 75% ISO keyboard with the Spanish
+// Latin-American legends this machine types with. Each row lists its keys
+// left to right as [evdev name, legend, width in key units, list name]. The
+// list name is how the key reads in the top-keys list where the legend is
+// ambiguous (two Shifts) or abbreviated. ISO Enter spans two rows, so it is
+// in both; its upper half carries no legend. Every row is 16 units wide.
+var KEYBOARD_UNITS = 16
+var KEYBOARD_ROWS = [
+  [["KEY_ESC", "Esc", 1, "Escape"], ["KEY_F1", "F1"], ["KEY_F2", "F2"], ["KEY_F3", "F3"],
+   ["KEY_F4", "F4"], ["KEY_F5", "F5"], ["KEY_F6", "F6"], ["KEY_F7", "F7"], ["KEY_F8", "F8"],
+   ["KEY_F9", "F9"], ["KEY_F10", "F10"], ["KEY_F11", "F11"], ["KEY_F12", "F12"],
+   ["KEY_SYSRQ", "Prt", 1, "Print Screen"], ["KEY_INSERT", "Ins", 1, "Insert"],
+   ["KEY_DELETE", "Del", 1, "Delete"]],
+  [["KEY_GRAVE", "|"], ["KEY_1", "1"], ["KEY_2", "2"], ["KEY_3", "3"], ["KEY_4", "4"],
+   ["KEY_5", "5"], ["KEY_6", "6"], ["KEY_7", "7"], ["KEY_8", "8"], ["KEY_9", "9"],
+   ["KEY_0", "0"], ["KEY_MINUS", "'"], ["KEY_EQUAL", "¿"],
+   ["KEY_BACKSPACE", "Bksp", 2, "Backspace"], ["KEY_HOME", "Home"]],
+  [["KEY_TAB", "Tab", 1.5], ["KEY_Q", "Q"], ["KEY_W", "W"], ["KEY_E", "E"], ["KEY_R", "R"],
+   ["KEY_T", "T"], ["KEY_Y", "Y"], ["KEY_U", "U"], ["KEY_I", "I"], ["KEY_O", "O"],
+   ["KEY_P", "P"], ["KEY_LEFTBRACE", "´"], ["KEY_RIGHTBRACE", "+"],
+   ["KEY_ENTER", "", 1.5], ["KEY_PAGEUP", "PgUp", 1, "Page Up"]],
+  [["KEY_CAPSLOCK", "Caps", 1.75, "Caps Lock"], ["KEY_A", "A"], ["KEY_S", "S"], ["KEY_D", "D"],
+   ["KEY_F", "F"], ["KEY_G", "G"], ["KEY_H", "H"], ["KEY_J", "J"], ["KEY_K", "K"],
+   ["KEY_L", "L"], ["KEY_SEMICOLON", "Ñ"], ["KEY_APOSTROPHE", "{"], ["KEY_BACKSLASH", "}"],
+   ["KEY_ENTER", "Enter", 1.25], ["KEY_PAGEDOWN", "PgDn", 1, "Page Down"]],
+  [["KEY_LEFTSHIFT", "Shift", 1.25, "Left Shift"], ["KEY_102ND", "<"], ["KEY_Z", "Z"],
+   ["KEY_X", "X"], ["KEY_C", "C"], ["KEY_V", "V"], ["KEY_B", "B"], ["KEY_N", "N"],
+   ["KEY_M", "M"], ["KEY_COMMA", ","], ["KEY_DOT", "."], ["KEY_SLASH", "-"],
+   ["KEY_RIGHTSHIFT", "Shift", 1.75, "Right Shift"], ["KEY_UP", "↑", 1, "Up"],
+   ["KEY_END", "End"]],
+  [["KEY_LEFTCTRL", "Ctrl", 1.25, "Left Ctrl"], ["KEY_LEFTMETA", "Super", 1.25],
+   ["KEY_LEFTALT", "Alt", 1.25], ["KEY_SPACE", "Space", 6.25], ["KEY_RIGHTALT", "AltGr"],
+   ["KEY_COMPOSE", "Menu"], ["KEY_RIGHTCTRL", "Ctrl", 1, "Right Ctrl"],
+   ["KEY_LEFT", "←", 1, "Left"], ["KEY_DOWN", "↓", 1, "Down"], ["KEY_RIGHT", "→", 1, "Right"]],
+]
+
+// One cell per drawn key, positioned in key units. `joinBelow` marks a cell
+// whose key continues in the next row (ISO Enter), so it is drawn reaching
+// down into the gap and the two halves read as one key.
+var KEYBOARD_CELLS = (function() {
+  var cells = []
+  for (var r = 0; r < KEYBOARD_ROWS.length; r++) {
+    var below = {}
+    var next = KEYBOARD_ROWS[r + 1] || []
+    for (var n = 0; n < next.length; n++) below[next[n][0]] = true
+    var x = 0
+    for (var i = 0; i < KEYBOARD_ROWS[r].length; i++) {
+      var k = KEYBOARD_ROWS[r][i]
+      var w = k[2] || 1
+      cells.push({ key: k[0], label: k[1], x: x, y: r, w: w, joinBelow: !!below[k[0]] })
+      x += w
+    }
+  }
+  return cells
+})()
+
+var KEY_LIST_NAMES = (function() {
+  var names = {}
+  for (var r = 0; r < KEYBOARD_ROWS.length; r++) {
+    for (var i = 0; i < KEYBOARD_ROWS[r].length; i++) {
+      var k = KEYBOARD_ROWS[r][i]
+      var name = k[3] || k[1]
+      if (name) names[k[0]] = name
+    }
+  }
+  return names
+})()
+
+// The modifier filter. A key press counts under a modifier when that
+// modifier was held; "plain" is no modifier at all.
+var KEY_FILTERS = [
+  { value: "all", label: "All" },
+  { value: "plain", label: "Plain" },
+  { value: "shift", label: "Shift" },
+  { value: "altgr", label: "AltGr" },
+  { value: "ctrl", label: "Ctrl" },
+  { value: "super", label: "Super" },
+]
+
+var DEFAULT_MOD_BITS = { shift: 1, ctrl: 2, alt: 4, altgr: 8, super: 16 }
+
+function keyListName(name) {
+  return KEY_LIST_NAMES[name] || String(name || "").replace(/^KEY_/, "")
+}
+
+function _keyFilterAdmits(filter, mods, modBits) {
+  if (filter === "plain") return mods === 0
+  var bit = (modBits && modBits[filter]) || DEFAULT_MOD_BITS[filter]
+  if (!bit) return true  // "all", or a filter this table does not know
+  return (mods & bit) !== 0
+}
+
+// Everything the heatmap section draws, for one key_heatmap response and one
+// modifier filter: the board's cells, the top keys (drawn or not), and the
+// total under the filter.
+//
+// A cell's intensity is sqrt(count / busiest drawn key). Space alone can be a
+// fifth of all presses: a linear ramp left every letter near the floor, and a
+// log ramp flattened the letters into one shade. sqrt keeps E and Z apart
+// with Space still on the same scale.
+function keyHeatmapView(heatmap, filter, topCount) {
+  var keys = heatmap && Array.isArray(heatmap.keys) ? heatmap.keys : []
+  var modBits = heatmap && heatmap.mod_bits
+  var counts = {}
+  var total = 0
+  for (var i = 0; i < keys.length; i++) {
+    var entry = keys[i]
+    var count = Number(entry.count) || 0
+    if (count <= 0 || !_keyFilterAdmits(filter, Number(entry.mods) || 0, modBits)) continue
+    counts[entry.name] = (counts[entry.name] || 0) + count
+    total += count
+  }
+
+  var busiest = 0
+  for (var c = 0; c < KEYBOARD_CELLS.length; c++) {
+    busiest = Math.max(busiest, counts[KEYBOARD_CELLS[c].key] || 0)
+  }
+  var cells = []
+  for (var d = 0; d < KEYBOARD_CELLS.length; d++) {
+    var cell = KEYBOARD_CELLS[d]
+    var n = counts[cell.key] || 0
+    cells.push({
+      key: cell.key, label: cell.label, x: cell.x, y: cell.y, w: cell.w,
+      joinBelow: cell.joinBelow, count: n,
+      intensity: busiest > 0 ? Math.sqrt(n / busiest) : 0,
+      hover: keyListName(cell.key) + " · " + formatKeyCount(n)
+        + (total > 0 ? " · " + formatKeyShare(n / total) : ""),
+    })
+  }
+
+  var names = Object.keys(counts)
+  names.sort(function(a, b) { return counts[b] - counts[a] || (a < b ? -1 : a > b ? 1 : 0) })
+  var top = []
+  for (var t = 0; t < names.length && t < (topCount || 10); t++) {
+    top.push({
+      name: names[t],
+      label: keyListName(names[t]),
+      share: formatKeyShare(counts[names[t]] / total),
+    })
+  }
+
+  return { cells: cells, top: top, total: total,
+           units: KEYBOARD_UNITS, rows: KEYBOARD_ROWS.length }
+}
+
+function formatKeyCount(count) {
+  return Number(count || 0).toLocaleString()
+}
+
+function formatKeyShare(share) {
+  var pct = 100 * (share || 0)
+  if (pct <= 0) return "0%"
+  if (pct < 0.1) return "<0.1%"
+  return (pct < 10 ? pct.toFixed(1) : String(Math.round(pct))) + "%"
+}
+
+function formatKeyTotal(total, filter) {
+  var presses = total > 0
+    ? formatKeyCount(total) + (total === 1 ? " press" : " presses")
+    : "No presses"
+  if (filter === "plain") return presses + " without modifiers"
+  for (var i = 0; i < KEY_FILTERS.length; i++) {
+    if (KEY_FILTERS[i].value === filter && filter !== "all") {
+      return presses + " with " + KEY_FILTERS[i].label
+    }
+  }
+  return total > 0 ? presses : "No key presses recorded yet"
+}
+
+// Dropdown options for the keyboard filter: every keyboard seen in the
+// window, plus the selected one if this window has not seen it, so the
+// selection can always be read and undone.
+function keyDeviceOptions(heatmap, selected) {
+  var options = [{ value: "", label: "All keyboards" }]
+  var devices = heatmap && Array.isArray(heatmap.devices) ? heatmap.devices : []
+  var seen = false
+  for (var i = 0; i < devices.length; i++) {
+    var name = String(devices[i].name || "")
+    if (!name) continue
+    if (name === selected) seen = true
+    options.push({ value: name, label: name })
+  }
+  if (selected && !seen) options.push({ value: selected, label: selected })
+  return options
+}

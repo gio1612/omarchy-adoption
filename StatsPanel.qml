@@ -19,9 +19,9 @@ import "StatsFormat.js" as Fmt
 // Loader already owns open/close for this popup.
 //
 // This file is composition and derivation only. Every visual piece lives in
-// its own component (SplitBar, Sparkline, TrendBars, RecordsList,
-// AuditLogSection) built on the shell's qs.Ui kit. The previous single-file
-// version hand-rolled all of them out of bare Rectangles, which is how it
+// its own component (SplitBar, Sparkline, TrendBars, KeyHeatmap,
+// RecordsList, AuditLogSection) built on the shell's qs.Ui kit. The previous
+// single-file version hand-rolled all of them out of bare Rectangles, which is how it
 // ended up assigning `borderSpec` -- a BorderSurface property -- to a plain
 // Rectangle, failing to load and taking the whole bar widget down with it.
 Panel {
@@ -52,9 +52,15 @@ Panel {
   property bool loggingEnabled: false
   property var logLines: []
   property int logTotal: 0
+  property var keyHeatmap: null
+  property string keyDevice: ""
+  // The modifier filter only reshapes the last answer, so it stays here
+  // rather than costing a request.
+  property string keyFilter: "all"
 
   signal toggleLogging()
   signal refreshLog()
+  signal keyDeviceSelected(string device)
 
   // --- derived series -------------------------------------------------------
   //
@@ -74,6 +80,8 @@ Panel {
   readonly property string oldestDayLabel:
     historySeries.length > 0 ? Fmt._shortDay(historySeries[0].day) : ""
   readonly property string trendTitle: historySeries.length + "-day trend"
+  readonly property var keyView: Fmt.keyHeatmapView(keyHeatmap, keyFilter, 10)
+  readonly property var keyDeviceOptions: Fmt.keyDeviceOptions(keyHeatmap, keyDevice)
 
   // "No input access" outranks "no data yet": the second is what the user
   // saw for as long as the first was true, with nothing pointing at the
@@ -433,6 +441,30 @@ Panel {
                 ? Fmt.formatAppLaunchTrendCaption(root.appLaunchTrend) : ""
               foreground: root.barForeground
               fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+            }
+
+            // 2.3.5 Per-key heatmap. Hidden, not empty, against a daemon
+            // too old to answer key_heatmap.
+            PanelSectionHeader {
+              visible: root.keyHeatmap !== null
+              text: "KEYS"
+              foreground: root.barForeground
+              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+            }
+
+            KeyHeatmap {
+              width: parent.width
+              visible: root.keyHeatmap !== null
+              view: root.keyView
+              filters: Fmt.KEY_FILTERS
+              filter: root.keyFilter
+              deviceOptions: root.keyDeviceOptions
+              device: root.keyDevice
+              caption: Fmt.formatKeyTotal(root.keyView.total, root.keyFilter)
+              foreground: root.barForeground
+              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+              onFilterSelected: function(value) { root.keyFilter = value }
+              onDeviceSelected: function(value) { root.keyDeviceSelected(value) }
             }
           }
 

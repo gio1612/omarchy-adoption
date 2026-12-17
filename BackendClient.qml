@@ -29,6 +29,7 @@ Item {
   property var lastStats: null
   property var lastRecords: null
   property var lastHistory: null
+  property var lastKeyHeatmap: null
   property var lastLog: []
   property int lastLogTotal: 0
   property int reconnectAttempt: 0
@@ -125,6 +126,17 @@ Item {
   function requestHistory(days) {
     sendCommand("history", { days: days || 14 }, function(ok, result) {
       if (ok && result) root.lastHistory = result
+    })
+  }
+
+  // `device` is a keyboard name from the last answer's `devices`, or empty
+  // for every keyboard. A daemon older than key_heatmap answers with an
+  // error, which leaves lastKeyHeatmap null and the section hidden.
+  function requestKeyHeatmap(windowArg, device) {
+    var fields = { window: windowArg || root.window }
+    if (device) fields.device = String(device)
+    sendCommand("key_heatmap", fields, function(ok, result) {
+      root.lastKeyHeatmap = ok && result ? result : null
     })
   }
 
