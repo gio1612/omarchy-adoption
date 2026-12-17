@@ -292,22 +292,17 @@ class Storage:
             "FROM typing_bursts WHERE ended_at >= ? AND ended_at < ?",
             (start, end)).fetchone()
 
-        nav_kb = self._conn.execute(
-            "SELECT COUNT(*) FROM nav_events WHERE occurred_at >= ? AND occurred_at < ? "
-            "AND method = 'keyboard'", (start, end)).fetchone()[0]
-        nav_mouse = self._conn.execute(
-            "SELECT COUNT(*) FROM nav_events WHERE occurred_at >= ? AND occurred_at < ? "
-            "AND method = 'mouse'", (start, end)).fetchone()[0]
+        nav_kb, nav_mouse = self._conn.execute(
+            "SELECT COALESCE(SUM(method = 'keyboard'),0), COALESCE(SUM(method = 'mouse'),0) "
+            "FROM nav_events WHERE occurred_at >= ? AND occurred_at < ?",
+            (start, end)).fetchone()
         cheatsheet_count = self._conn.execute(
             "SELECT COUNT(*) FROM cheatsheet_invocations "
             "WHERE occurred_at >= ? AND occurred_at < ?", (start, end)).fetchone()[0]
-
-        app_launch_keybind = self._conn.execute(
-            "SELECT COUNT(*) FROM app_launch_events WHERE occurred_at >= ? "
-            "AND occurred_at < ? AND method = 'keybind'", (start, end)).fetchone()[0]
-        app_launch_panel = self._conn.execute(
-            "SELECT COUNT(*) FROM app_launch_events WHERE occurred_at >= ? "
-            "AND occurred_at < ? AND method = 'panel'", (start, end)).fetchone()[0]
+        app_launch_keybind, app_launch_panel = self._conn.execute(
+            "SELECT COALESCE(SUM(method = 'keybind'),0), COALESCE(SUM(method = 'panel'),0) "
+            "FROM app_launch_events WHERE occurred_at >= ? AND occurred_at < ?",
+            (start, end)).fetchone()
 
         self._conn.execute(
             "INSERT INTO daily_rollup(day, typing_burst_count, typing_keystroke_total, "

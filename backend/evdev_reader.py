@@ -379,15 +379,18 @@ class EvdevSource:
                 device.close()
 
     def _handle_event(self, event, path: str | None = None) -> None:
+        # Checked before building the line: this runs on every keystroke and
+        # wheel tick, and the f-string costs more than the event handling.
+        audit = path is not None and self.logging_enabled
         if event.type == e.EV_KEY:
-            if path is not None:
+            if audit:
                 if event.code in _MOUSE_BUTTONS and event.value == 1:
                     self._log(f"device:{path} mouse:click")
                 else:
                     self._log(f"device:{path} key")
             self._handle_key(event.code, event.value, time.monotonic(), time.time())
         elif event.type == e.EV_REL:
-            if path is not None and event.code in _MOUSE_WHEEL:
+            if audit and event.code in _MOUSE_WHEEL:
                 self._log(f"device:{path} mouse:wheel")
             self._handle_motion(event.code, event.value, time.monotonic())
         elif event.type == e.EV_ABS:
