@@ -11,6 +11,8 @@ lean on Hyprland's keyboard-driven workflow versus the mouse:
 - **SUPER+K usage count** (how often you open the keybindings cheatsheet)
 - **Per-key usage**: how often each key is pressed, per keyboard and modifier
   combination, for a heatmap and for keyboard-layout work
+- **Layer cheat sheet**: every layer of a Vial keyboard layout, drawn on a
+  Corne, while you learn it
 
 Everything is derived and aggregated locally. **No keystroke log, typed text,
 key order or event time is ever stored**: only one number per day for each
@@ -198,6 +200,22 @@ python3 tools/key_heatmap.py --device "DH747 W Corne"   # one keyboard
 The `devices` list in the JSON output gives the keyboard names to pass to
 `--device`. The same data comes from the socket command
 `{"command":"key_heatmap","window":"week","device":"..."}`.
+
+## Layer cheat sheet
+
+Set the widget's **Vial layout file (.vil)** setting to a layout saved from
+Vial (File > Save current layout). The panel then shows a **Corne layers**
+section: "All" draws every layer on one picture, the base legend large and
+one coloured line per layer, with the key that holds a layer filled in its
+colour; a layer button shows that layer alone with the chord each key sends.
+Symbols follow your keyboard layout (Spanish Latin America or US), and a
+chord Hyprland binds reads as what the bind does (`Super+1` is "WS 1"). Save
+the file again and the panel follows within ten seconds. The file is only
+read; nothing from it is stored.
+
+```sh
+python3 tools/keymap_cheatsheet.py ~/layouts/board.vil   # the same reading, as JSON
+```
 
 ## How it works (brief)
 
