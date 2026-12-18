@@ -1,30 +1,72 @@
-"""Raw Hyprland IPC event-stream client (socket2).
+"""Hyprland's event socket (socket2): connection, and what its lines mean.
 
-Independent of the Omarchy shell -- connects directly to Hyprland's own
-per-instance event socket. Not an Omarchy-documented convention; no `socat`
-dependency, a raw asyncio Unix connection is enough.
+Connects straight to the compositor's per-instance socket and reconnects with
+backoff, so a Hyprland restart never takes the daemon down.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Callable
 
-NAV_EVENT_PREFIXES = ("workspace>>", "workspacev2>>", "activewindow>>", "activewindowv2>>")
-OPENWINDOW_EVENT_PREFIX = "openwindow>>"
+from events import ConfigReloaded, FocusChanged, HyprEvent, WindowClosed, WindowOpened
+
 RECONNECT_MIN_S = 0.5
 RECONNECT_MAX_S = 5.0
 
 
-def _newest_live_signature(runtime_dir: str) -> str | None:
-    """Finds the running Hyprland instance without trusting the environment.
+class FocusTracker:
+    """Tracks what has focus and reports only real changes.
 
-    When launched as a systemd --user service at login, this daemon often
-    starts BEFORE Hyprland has exported HYPRLAND_INSTANCE_SIGNATURE to the
-    user manager, so the variable can be permanently absent. The runtime dir
-    is ground truth: pick the most recently touched instance dir that
-    actually has a live .socket2.sock."""
+    Hyprland re-emits `activewindow` with an unchanged address whenever the
+    focused window retitles, and toggling a special workspace emits no
+    workspace event, so the events themselves are not navigation. The v1
+    twins of each v2 event are ignored. A field's first value after
+    (re)connecting is learned, not reported: socket2 sends no initial state."""
+
+    def __init__(self) -> None:
+        self._address: str | None = None
+        self._workspace: str | None = None
+        self._monitor: str | None = None
+        self._specials: dict[str, str] = {}
+
+    def feed(self, line: str, at: float) -> HyprEvent | None:
+        name, _, data = line.partition(">>")
+        if name == "activewindowv2":
+            return self._change("_address", data, at)
+        if name == "workspacev2":
+            return self._change("_workspace", data.partition(",")[0], at)
+        if name == "focusedmonv2":
+            return self._change("_monitor", data.partition(",")[0], at)
+        if name == "activespecialv2":
+            special, _, monitor = data.rpartition(",")
+            special = special.partition(",")[0]
+            if self._specials.get(monitor, "") == special:
+                return None
+            self._specials[monitor] = special
+            return FocusChanged(at)
+        if name == "openwindow":
+            return WindowOpened(at)
+        if name == "closewindow":
+            return WindowClosed(at)
+        if name == "configreloaded":
+            return ConfigReloaded()
+        return None
+
+    def _change(self, field: str, value: str, at: float) -> FocusChanged | None:
+        previous = getattr(self, field)
+        setattr(self, field, value)
+        if previous is None or previous == value:
+            return None
+        return FocusChanged(at)
+
+
+def _newest_live_signature(runtime_dir: str) -> str | None:
+    """The most recently started instance with a live socket2. When this
+    service starts at login before Hyprland exports its signature to the
+    user manager, the runtime dir is the only ground truth."""
     base = os.path.join(runtime_dir, "hypr")
     try:
         entries = list(os.scandir(base))
@@ -45,28 +87,38 @@ def _newest_live_signature(runtime_dir: str) -> str | None:
 
 def socket2_path(runtime_dir: str | None = None,
                   signature: str | None = None) -> str | None:
+    """The named instance's event socket if it is live, else the newest live
+    instance's. The environment's signature goes stale when Hyprland
+    restarts under a running service."""
     runtime_dir = runtime_dir or os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-    signature = signature or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
-    if not signature:
-        signature = _newest_live_signature(runtime_dir)
-    if not signature:
-        return None
-    path = f"{runtime_dir}/hypr/{signature}/.socket2.sock"
-    return path if os.path.exists(path) else None
+    named = signature or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    for candidate in (named, _newest_live_signature(runtime_dir)):
+        if candidate:
+            path = f"{runtime_dir}/hypr/{candidate}/.socket2.sock"
+            if os.path.exists(path):
+                return path
+    return None
+
+
+async def _close_writer(writer: asyncio.StreamWriter | None) -> None:
+    if writer is None:
+        return
+    try:
+        writer.close()
+        await writer.wait_closed()
+    except (OSError, ConnectionError, RuntimeError):
+        pass
 
 
 class HyprSocketClient:
-    """Connects to Hyprland's socket2 and dispatches nav / config-reload /
-    openwindow events. Reconnects with backoff on compositor restart so a
-    Hyprland restart never takes down the rest of the daemon."""
+    """Reads socket2 and hands each meaningful event to `sink`. Every
+    (re)connect is reported as ConfigReloaded: binds may have changed."""
 
-    def __init__(self, on_nav_event: Callable[[], None],
-                 on_config_reloaded: Callable[[], Awaitable[None] | None],
-                 on_openwindow_event: Callable[[], None]):
-        self._on_nav_event = on_nav_event
-        self._on_config_reloaded = on_config_reloaded
-        self._on_openwindow_event = on_openwindow_event
+    def __init__(self, sink: Callable[[HyprEvent], object]):
+        self._sink = sink
         self._stop = False
+        # The instance last connected to, for hyprctl calls to target.
+        self.signature: str | None = None
 
     def stop(self) -> None:
         self._stop = True
@@ -78,41 +130,28 @@ class HyprSocketClient:
             if not path:
                 await asyncio.sleep(RECONNECT_MAX_S)
                 continue
+            writer = None
             try:
-                reader, _writer = await asyncio.open_unix_connection(path)
-                # When auto-started at login before Hyprland exports its env
-                # to systemd --user, this daemon won't have the signature.
-                # Now that we know it's live, set it so child processes
-                # (hyprctl binds -j for the allowlist) inherit it.
-                if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-                    sig = os.path.basename(os.path.dirname(path))
-                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+                reader, writer = await asyncio.open_unix_connection(path)
+                self.signature = os.path.basename(os.path.dirname(path))
                 backoff = RECONNECT_MIN_S
-                await self._invoke_config_reloaded()
-                await self._read_loop(reader)
+                self._sink(ConfigReloaded())
+                await self._read_loop(reader, FocusTracker())
             except (OSError, ConnectionError):
                 pass
+            finally:
+                await _close_writer(writer)
             if self._stop:
                 return
             await asyncio.sleep(backoff)
             backoff = min(RECONNECT_MAX_S, backoff * 2)
 
-    async def _read_loop(self, reader: asyncio.StreamReader) -> None:
+    async def _read_loop(self, reader: asyncio.StreamReader, tracker: FocusTracker) -> None:
         while not self._stop:
             line = await reader.readline()
             if not line:
                 return  # socket closed -- outer loop reconnects
-            text = line.decode("utf-8", errors="replace").strip()
-            if not text:
-                continue
-            if text.startswith(NAV_EVENT_PREFIXES):
-                self._on_nav_event()
-            elif text.startswith(OPENWINDOW_EVENT_PREFIX):
-                self._on_openwindow_event()
-            elif text.startswith("configreloaded>>"):
-                await self._invoke_config_reloaded()
-
-    async def _invoke_config_reloaded(self) -> None:
-        result = self._on_config_reloaded()
-        if asyncio.iscoroutine(result):
-            await result
+            event = tracker.feed(line.decode("utf-8", errors="replace").strip(),
+                                 time.monotonic())
+            if event is not None:
+                self._sink(event)

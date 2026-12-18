@@ -1,16 +1,15 @@
 import QtQuick
 import Quickshell
+import qs.Commons as Commons
 import qs.Ui
 
 import "StatsFormat.js" as Fmt
 
 // kind: "bar-widget". `opened`, `popoutSwitchClosing`, open()/close()/
-// toggle()/closeForPopoutSwitch() are NOT part of the BarWidget base type
-// (confirmed against shell/Ui/BarWidget.qml, which only provides bar,
-// moduleName, settings, vertical, barSize, broadcast(), setting()) -- the
-// official docs require plugin authors to implement them, forwarding to the
-// loaded StatsPanel so "opened" stays in sync ("panel opens once but not
-// again" if this forwarding is skipped).
+// toggle()/closeForPopoutSwitch() are NOT part of the BarWidget base type:
+// plugin authors implement them, forwarding to the loaded StatsPanel so
+// "opened" stays in sync ("panel opens once but not again" if this
+// forwarding is skipped).
 BarWidget {
   id: root
 
@@ -26,64 +25,41 @@ BarWidget {
     if (panelLoader.item) panelLoader.item.closeForPopoutSwitch()
   }
 
-  readonly property string windowLabel: String(root.setting("window", "Today"))
-  readonly property string windowKey: {
-    var w = windowLabel.toLowerCase()
-    if (w.indexOf("week") >= 0) return "week"
-    if (w.indexOf("month") >= 0) return "month"
-    if (w.indexOf("all") >= 0) return "all"
-    return "today"
+  readonly property string windowKey: Fmt.windowFor(root.setting("window", "Today")).key
+  readonly property var label: Fmt.barLabel(client.connected, client.lastStats,
+                                            Commons.I18n.formatNumber)
+
+  // The panel's window buttons write the same setting the settings panel
+  // edits. Applied locally first so the panel follows the click; the
+  // shell.json write comes back through the bar as the same value.
+  function selectWindow(key) {
+    var entry = { id: root.moduleName }
+    for (var name in root.settings) if (name !== "id") entry[name] = root.settings[name]
+    entry.window = Fmt.windowFor(key).label
+    root.settings = entry
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
+      root.bar.shell.updateEntryInline(root.moduleName, entry)
   }
-
-  readonly property var stats: backend.lastStats
-  readonly property bool hasData: !!(stats && stats.has_data)
-  readonly property bool loggingEnabled: backend.loggingEnabled
-  readonly property var logLines: backend.lastLog
-  readonly property real wpmAvg: (stats && stats.wpm_avg !== null && stats.wpm_avg !== undefined)
-    ? Number(stats.wpm_avg) : 0
-  readonly property real wpmLast: (stats && stats.wpm_last !== null && stats.wpm_last !== undefined)
-    ? Number(stats.wpm_last) : 0
-  readonly property int navKeyboardCount: stats ? Number(stats.nav_keyboard || 0) : 0
-  readonly property int navMouseCount: stats ? Number(stats.nav_mouse || 0) : 0
-  readonly property real mouseWeight: stats ? Number(stats.mouse_weight || 1.0) : 1.0
-  readonly property var navKeyboardPct: stats ? stats.nav_keyboard_pct : null
-  readonly property int cheatsheetCount: stats ? Number(stats.cheatsheet_count || 0) : 0
-  readonly property int appLaunchKeybindCount: stats ? Number(stats.app_launch_keybind || 0) : 0
-  readonly property int appLaunchPanelCount: stats ? Number(stats.app_launch_panel || 0) : 0
-  readonly property var appLaunchKeybindPct: stats ? stats.app_launch_keybind_pct : null
-
-  readonly property string compactLabel: Fmt.formatCompactLabel(
-    backend.connected, hasData, wpmAvg, navKeyboardPct)
-
-  onWindowKeyChanged: backend.requestStats(windowKey)
-  onOpenedChanged: if (opened) {
-    backend.requestRecords()
-    backend.requestHistory(14)
-    backend.requestLog()
-  }
-  onLoggingEnabledChanged: if (root.loggingEnabled) backend.requestLog()
 
   BackendClient {
-    id: backend
+    id: client
     window: root.windowKey
   }
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // A bare MouseArea is not reliably clickable here: the bar's own
-  // per-slot MouseArea (drag-to-reorder) sits on top of every widget and
-  // only forwards presses to a target that exposes triggerPress() (either
-  // self-registered via WidgetButton, or exposed on the slot's activeItem
-  // directly) -- see Bar.qml's moduleClickTargetAt/pressModuleClickTarget.
-  // Every other first- and third-party bar widget uses WidgetButton for
-  // exactly this reason.
+  // A bare MouseArea is not reliably clickable here: the bar's own per-slot
+  // MouseArea (drag-to-reorder) sits on top of every widget and only
+  // forwards presses to a target that registers through WidgetButton.
   WidgetButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.compactLabel
-    hasVisualContent: text !== ""
+    text: root.label.text
+    tooltipText: root.label.tooltip
+    dimmed: root.label.status === "offline"
+    active: root.label.status === "blocked"
 
     onPressed: function(b) { if (b === Qt.LeftButton) root.toggle() }
   }
@@ -96,29 +72,8 @@ BarWidget {
         anchorItem: root
         bar: root.bar
         moduleName: root.moduleName
-        windowKey: root.windowKey
-        windowLabel: root.windowLabel
-        connectedToDaemon: backend.connected
-        hasData: root.hasData
-        wpmAvg: root.wpmAvg
-        wpmLast: root.wpmLast
-        navKeyboardCount: root.navKeyboardCount
-        navMouseCount: root.navMouseCount
-        mouseWeight: root.mouseWeight
-        navKeyboardPct: root.navKeyboardPct
-        cheatsheetCount: root.cheatsheetCount
-        appLaunchKeybindCount: root.appLaunchKeybindCount
-        appLaunchPanelCount: root.appLaunchPanelCount
-        appLaunchKeybindPct: root.appLaunchKeybindPct
-        records: backend.lastRecords
-        history: backend.lastHistory
-        loggingEnabled: root.loggingEnabled
-        logLines: root.logLines
-        onToggleLogging: {
-          backend.setLogging(!root.loggingEnabled)
-          backend.requestLog()
-        }
-        onRefreshLog: backend.requestLog()
+        backend: client
+        onWindowSelected: function(key) { root.selectWindow(key) }
       }
     }
   }

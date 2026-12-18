@@ -1,26 +1,73 @@
 .pragma library
+.import "KeyboardLayouts.js" as Layouts
 
-// Pure formatting helpers, no state. Shared by BarWidget.qml and StatsPanel.qml.
+// Every number the widget shows is derived here, from protocol v2 results
+// (docs/protocol.md). No state. `num(value, decimals)` formats a number for
+// display; the QML passes Commons.I18n.formatNumber, tests pass nothing.
 
-function formatCompactLabel(connected, hasData, wpmAvg, navKeyboardPct) {
-  if (!connected) return "Adoption: offline"
-  if (!hasData) return "No data yet"
-  var wpm = Math.round(wpmAvg || 0)
-  var navPart = "—"
-  if (navKeyboardPct !== null && navKeyboardPct !== undefined) {
-    navPart = Math.round(navKeyboardPct) + "% kbd"
+var GLYPH = {
+  keyboard: "\u{F030C}",
+  lightning: "\u{F140B}",
+  rocket: "\u{F14DE}",
+  up: "\u{F19B2}",
+  down: "\u{F19B3}",
+  alert: "\u{F0026}",
+  unplugged: "\u{F06A6}",
+  hourglass: "\u{F051F}",
+  expand: "\u{F0140}",
+  collapse: "\u{F0142}",
+}
+
+// The four windows the daemon answers for. `label` is also the value the
+// manifest's enum setting stores. `prev` is how the previous period of the
+// same length reads after "vs"; `all` has none.
+var WINDOWS = [
+  { key: "today", label: "Today", title: "Today", inSpan: "today", prev: "yesterday" },
+  { key: "week", label: "Week", title: "Last 7 days", inSpan: "in the last 7 days",
+    prev: "the previous 7 days" },
+  { key: "month", label: "Month", title: "Last 30 days", inSpan: "in the last 30 days",
+    prev: "the previous 30 days" },
+  { key: "all", label: "All", title: "All time", inSpan: "yet", prev: "" },
+]
+
+function windowFor(value) {
+  var v = String(value || "").toLowerCase()
+  for (var i = 0; i < WINDOWS.length; i++) {
+    if (WINDOWS[i].key === v || WINDOWS[i].label.toLowerCase() === v) return WINDOWS[i]
   }
-  return navPart + " · " + wpm + "wpm"
+  return WINDOWS[0]
 }
 
-function formatWindowLabel(windowKey) {
-  if (windowKey === "week") return "This week"
-  if (windowKey === "month") return "This month"
-  if (windowKey === "all") return "All-time"
-  return "Today"
+function windowOptions() {
+  var options = []
+  for (var i = 0; i < WINDOWS.length; i++) {
+    options.push({ value: WINDOWS[i].key, label: WINDOWS[i].label })
+  }
+  return options
 }
 
-function _shortDay(day) {
+function plainNumber(value, decimals) {
+  return decimals === undefined ? String(value) : Number(value).toFixed(decimals)
+}
+
+function _num(num) {
+  return typeof num === "function" ? num : plainNumber
+}
+
+function _isNum(value) {
+  return value !== null && value !== undefined && value !== "" && isFinite(Number(value))
+}
+
+function compactCount(count, num) {
+  num = _num(num)
+  var n = Math.max(0, Math.round(Number(count) || 0))
+  if (n < 10000) return num(n)
+  if (n < 100000) return num(n / 1000, 1) + "k"
+  if (n < 1000000) return num(Math.round(n / 1000)) + "k"
+  return num(n / 1000000, 1) + "M"
+}
+
+function shortDay(day) {
   if (!day) return ""
   var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -29,191 +76,373 @@ function _shortDay(day) {
   return months[Number(parts[1]) - 1] + " " + Number(parts[2])
 }
 
-function recordCards(records) {
-  if (!records) return []
-  var cards = []
-  if (records.fastest_burst_wpm) {
-    cards.push({
-      icon: "⚡",
-      label: "Fastest typing burst",
-      value: Math.round(records.fastest_burst_wpm.value) + " WPM",
-      day: _shortDay(records.fastest_burst_wpm.day),
-    })
-  }
-  if (records.busiest_keystroke_day) {
-    cards.push({
-      icon: "🔥",
-      label: "Busiest day",
-      value: Number(records.busiest_keystroke_day.value).toLocaleString() + " keys",
-      day: _shortDay(records.busiest_keystroke_day.day),
-    })
-  }
-  if (records.best_keyboard_day) {
-    cards.push({
-      icon: "⌨",
-      label: "Most keyboard-driven day",
-      value: Math.round(records.best_keyboard_day.value) + "% kbd",
-      day: _shortDay(records.best_keyboard_day.day),
-    })
-  }
-  if (records.best_keybind_launch_day) {
-    cards.push({
-      icon: "🎯",
-      label: "Most keybind-driven launch day",
-      value: Math.round(records.best_keybind_launch_day.value) + "% via keybind",
-      day: _shortDay(records.best_keybind_launch_day.day),
-    })
-  }
-  return cards
+// ------------------------------------------------------------------ status
+
+// Without the `input` group most /dev/input nodes are EACCES: the daemon
+// runs and measures nothing, which would otherwise read as "no data yet".
+function inputBlocked(stats) {
+  var health = stats && stats.input_health
+  if (!health) return false
+  return Number(health.keyboards || 0) === 0 && Number(health.blocked || 0) > 0
 }
 
-function formatNavCaption(navKeyboardCount, navMouseCount, mouseWeight) {
-  var total = (navKeyboardCount || 0) + (navMouseCount || 0)
-  if (total === 0) return "No navigation recorded yet"
-  var caption = (navKeyboardCount || 0) + " keys · " + (navMouseCount || 0) + " clicks"
-  if (mouseWeight && mouseWeight !== 1) {
-    caption += " · mouse ×" + Number(mouseWeight).toFixed(1).replace(/\.0$/, "")
+// One state for the whole widget, most actionable first.
+function panelStatus(connected, stats) {
+  if (!connected) return "offline"
+  if (inputBlocked(stats)) return "blocked"
+  if (!stats || !stats.has_data) return "empty"
+  return "ready"
+}
+
+function inputWarning(health, num) {
+  num = _num(num)
+  if (!health) return ""
+  return "Can't read your keyboard: " + num(Number(health.blocked || 0)) + " of "
+    + num(Number(health.total || 0))
+    + " input devices are permission-denied, so nothing is being measured."
+}
+
+function inputHealthLine(health, num) {
+  num = _num(num)
+  if (!health) return ""
+  var keyboards = Number(health.keyboards || 0)
+  return "Reading " + num(Number(health.readable || 0)) + " of " + num(Number(health.total || 0))
+    + " input devices · " + num(keyboards) + (keyboards === 1 ? " keyboard" : " keyboards")
+}
+
+// ------------------------------------------------------------------ stats
+
+function _pctText(value, num) {
+  return _isNum(value) ? num(Math.round(Number(value))) + "%" : "—"
+}
+
+// Change against the previous period of the same length, in whole `unit`s.
+// null when either side is missing: `all` has no previous period.
+function delta(current, previous, unit, num) {
+  num = _num(num)
+  if (!_isNum(current) || !_isNum(previous)) return null
+  var diff = Math.round(Number(current) - Number(previous))
+  if (diff === 0) return { dir: 0, text: "no change" }
+  return { dir: diff > 0 ? 1 : -1,
+           text: (diff > 0 ? "+" : "\u2212") + num(Math.abs(diff)) + " " + unit }
+}
+
+function _versus(d, win) {
+  if (!d || !win.prev) return null
+  return { dir: d.dir, text: d.text + " vs " + win.prev }
+}
+
+function _count(value) {
+  return Math.max(0, Math.round(Number(value) || 0))
+}
+
+function _navCaption(nav, mouseWeight, num) {
+  var k = _count(nav.keyboard), m = _count(nav.mouse), u = _count(nav.unattributed)
+  if (k + m + u === 0) return "No window switches yet"
+  var caption = num(k) + " keyboard · " + num(m) + " mouse switches"
+  if (_isNum(mouseWeight) && Number(mouseWeight) !== 1) {
+    caption += " · mouse ×" + num(Number(mouseWeight), 1)
   }
+  return caption + "\n" + num(u) + " unattributed, not in the share"
+}
+
+function _launchCaption(launch, num) {
+  var k = _count(launch.keybind), p = _count(launch.panel)
+  if (k + p === 0) return "No app launches yet"
+  return num(k) + " keybind · " + num(p) + " panel launches"
+}
+
+function _cheatsheetLine(cheat, win, num) {
+  var count = _count(cheat.count)
+  var text = "SUPER+K cheatsheet opened " + num(count) + "×"
+  if (win.prev && _isNum(cheat.prev_count)) {
+    text += " · " + num(_count(cheat.prev_count)) + "× " + win.prev
+  }
+  return text
+}
+
+function _typingCaption(typing, num) {
+  var bursts = _count(typing.bursts)
+  if (bursts === 0) return "No typing bursts yet"
+  var caption = num(bursts) + (bursts === 1 ? " burst" : " bursts")
+  if (_isNum(typing.wpm_last)) caption += " · last burst " + num(Math.round(typing.wpm_last)) + " WPM"
   return caption
 }
 
-function formatCheatsheetCount(count) {
-  count = count || 0
-  return count + " " + (count === 1 ? "time" : "times")
+// Every scalar the panel shows for one `stats` result, already formatted.
+function statsView(stats, num) {
+  num = _num(num)
+  var s = stats || {}
+  var win = windowFor(s.window)
+  var nav = s.nav || {}
+  var launch = s.launch || {}
+  var typing = s.typing || {}
+  return {
+    window: win,
+    since: shortDay(s.since),
+    nav: {
+      value: _pctText(nav.keyboard_pct, num),
+      delta: _versus(delta(nav.keyboard_pct, nav.prev_keyboard_pct, "pts", num), win),
+      caption: _navCaption(nav, s.mouse_weight, num),
+    },
+    launch: {
+      value: _pctText(launch.keybind_pct, num),
+      delta: _versus(delta(launch.keybind_pct, launch.prev_keybind_pct, "pts", num), win),
+      caption: _launchCaption(launch, num),
+    },
+    cheatsheet: _cheatsheetLine(s.cheatsheet || {}, win, num),
+    typing: {
+      value: _isNum(typing.wpm_avg) ? num(Math.round(Number(typing.wpm_avg))) : "—",
+      delta: _versus(delta(typing.wpm_avg, typing.prev_wpm_avg, "WPM", num), win),
+      caption: _typingCaption(typing, num),
+    },
+  }
 }
+
+// The bar shows the keyboard-navigation share and nothing else; the
+// tooltip carries the rest and the window it covers.
+function barLabel(connected, stats, num) {
+  num = _num(num)
+  var status = panelStatus(connected, stats)
+  if (status === "offline") {
+    return { status: status, text: GLYPH.keyboard, tooltip: "Adoption tracker: daemon offline" }
+  }
+  if (status === "blocked") {
+    return { status: status, text: GLYPH.keyboard, tooltip: "Adoption tracker: no input access" }
+  }
+  var view = statsView(stats, num)
+  var pct = stats && stats.nav ? stats.nav.keyboard_pct : null
+  if (!_isNum(pct)) {
+    return { status: status, text: GLYPH.keyboard,
+             tooltip: "No window switches recorded " + view.window.inSpan }
+  }
+  return {
+    status: status,
+    text: GLYPH.keyboard + " " + view.nav.value,
+    tooltip: view.window.title + ": keyboard navigation " + view.nav.value
+      + " · keybind launches " + view.launch.value + " · " + view.typing.value + " WPM",
+  }
+}
+
+// ---------------------------------------------------------------- history
 
 function historySeries(history) {
   return (history && Array.isArray(history.series)) ? history.series : []
 }
 
-function hasWpmTrend(history) {
-  var series = historySeries(history)
-  var count = 0
-  for (var i = 0; i < series.length; i++) {
-    if (series[i].wpm_avg !== null && series[i].wpm_avg !== undefined) count++
-  }
-  return count >= 2
-}
-
-function wpmSparkPoints(history) {
-  var series = historySeries(history)
-  if (series.length === 0) return []
-
-  var min = null, max = null
-  for (var i = 0; i < series.length; i++) {
-    var v = series[i].wpm_avg
-    if (v === null || v === undefined) continue
-    if (min === null || v < min) min = v
-    if (max === null || v > max) max = v
-  }
-
-  var points = []
-  var denom = Math.max(1, series.length - 1)
-  for (var j = 0; j < series.length; j++) {
-    var value = series[j].wpm_avg
-    var x = j / denom
-    var y
-    if (value === null || value === undefined) {
-      y = null
-    } else if (min === max) {
-      y = 0.5
-    } else {
-      y = (value - min) / (max - min)
-    }
-    points.push({ x: x, y: y })
-  }
-  return points
-}
-
-function keyboardTrendBars(history) {
-  if (!history) return []
+// One bar per day. `absent` is a day before the navigation series started
+// (its nav fields are null): nothing is drawn for it. `frac` is null on a
+// day inside the series with no attributed switches.
+function trendBars(history) {
   var series = historySeries(history)
   var bars = []
   for (var i = 0; i < series.length; i++) {
     var day = series[i]
+    var absent = day.nav_keyboard === null || day.nav_keyboard === undefined
     bars.push({
       day: day.day,
-      kbFrac: (day.nav_keyboard_pct !== null && day.nav_keyboard_pct !== undefined)
-        ? day.nav_keyboard_pct / 100 : null,
+      absent: absent,
+      frac: !absent && _isNum(day.nav_keyboard_pct) ? Number(day.nav_keyboard_pct) / 100 : null,
     })
   }
   return bars
 }
 
-function cheatsheetTrend(history) {
+// Daily WPM on a fixed zero floor with headroom above the best day, so a
+// 60-to-61 wobble draws as the one-WPM change it is. `points` y is 0..1
+// (null breaks the line); low/high/ceiling label the chart.
+function sparkline(history) {
   var series = historySeries(history)
-  if (series.length < 4) return null
-
-  var mid = Math.floor(series.length / 2)
-  var older = series.slice(0, mid)
-  var recent = series.slice(mid)
-
-  var olderSum = 0
-  for (var i = 0; i < older.length; i++) olderSum += (older[i].cheatsheet_count || 0)
-  var recentSum = 0
-  for (var j = 0; j < recent.length; j++) recentSum += (recent[j].cheatsheet_count || 0)
-
-  if (olderSum === 0 && recentSum === 0) return null
-
-  var direction = "flat"
-  if (recentSum <= olderSum - 1 && recentSum < olderSum * 0.9) {
-    direction = "down"
-  } else if (recentSum >= olderSum + 1 && recentSum > olderSum * 1.1) {
-    direction = "up"
+  var low = null, high = null, present = 0
+  for (var i = 0; i < series.length; i++) {
+    var v = series[i].wpm_avg
+    if (!_isNum(v)) continue
+    v = Number(v)
+    present++
+    if (low === null || v < low) low = v
+    if (high === null || v > high) high = v
   }
+  if (present < 2) return { points: [], low: low, high: high, ceiling: 0 }
 
-  return { direction: direction, olderSum: olderSum, recentSum: recentSum }
+  var ceiling = Math.max(10, Math.ceil(high * 1.15 / 10) * 10)
+  var points = []
+  var denom = Math.max(1, series.length - 1)
+  for (var j = 0; j < series.length; j++) {
+    var value = series[j].wpm_avg
+    points.push({ x: j / denom, y: _isNum(value) ? Number(value) / ceiling : null })
+  }
+  return { points: points, low: low, high: high, ceiling: ceiling }
 }
 
-function formatCheatsheetTrendCaption(trend) {
-  if (trend === null || trend === undefined) return ""
-  if (trend.direction === "down") {
-    return "↓ leaning on it less (" + trend.olderSum + " → " + trend.recentSum + ")"
+// ---------------------------------------------------------------- records
+
+function recordCards(records, num) {
+  num = _num(num)
+  if (!records) return []
+  var defs = [
+    ["fastest_burst_wpm", GLYPH.lightning, "Fastest typing burst", " WPM"],
+    ["best_keyboard_day", GLYPH.keyboard, "Best keyboard navigation day", "% keyboard"],
+    ["best_keybind_launch_day", GLYPH.rocket, "Best keybind launch day", "% keybind"],
+  ]
+  var cards = []
+  for (var i = 0; i < defs.length; i++) {
+    var rec = records[defs[i][0]]
+    if (!rec || !_isNum(rec.value)) continue
+    cards.push({ icon: defs[i][1], label: defs[i][2],
+                 value: num(Math.round(Number(rec.value))) + defs[i][3],
+                 day: shortDay(rec.day) })
   }
-  if (trend.direction === "up") {
-    return "↑ using it more (" + trend.olderSum + " → " + trend.recentSum + ")"
-  }
-  return "steady (" + trend.recentSum + " this period)"
+  return cards
 }
 
-function formatAppLaunchCaption(keybindCount, panelCount) {
-  var total = (keybindCount || 0) + (panelCount || 0)
-  if (total === 0) return "No app launches recorded yet"
-  return (keybindCount || 0) + " via keybind · " + (panelCount || 0) + " via panel"
+// ---------------------------------------------------------------- colour
+
+function _channel(c) {
+  return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
 }
 
-function appLaunchTrend(history) {
-  var series = historySeries(history)
-  if (series.length < 4) return null
+// WCAG relative luminance of a colour with r, g, b in 0..1 (a QML color).
+function luminance(color) {
+  return 0.2126 * _channel(color.r) + 0.7152 * _channel(color.g) + 0.0722 * _channel(color.b)
+}
 
-  var mid = Math.floor(series.length / 2)
-  var older = series.slice(0, mid)
-  var recent = series.slice(mid)
+function contrastRatio(a, b) {
+  var la = luminance(a), lb = luminance(b)
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
 
-  function halfPct(half) {
-    var kb = 0, total = 0
-    for (var i = 0; i < half.length; i++) {
-      kb += (half[i].app_launch_keybind || 0)
-      total += (half[i].app_launch_keybind || 0) + (half[i].app_launch_panel || 0)
+// The hot end of the heatmap ramp: the accent, unless the theme's accent
+// barely separates from the card, where the text colour is used instead.
+function heatHotColor(accent, foreground, background) {
+  return contrastRatio(accent, background) >= 3 ? accent : foreground
+}
+
+// ------------------------------------------------------------ key heatmap
+
+var KEY_FILTERS = [
+  { value: "all", label: "All" },
+  { value: "plain", label: "Plain" },
+  { value: "shift", label: "Shift" },
+  { value: "altgr", label: "AltGr" },
+  { value: "ctrl", label: "Ctrl" },
+  { value: "super", label: "Super" },
+]
+
+var DEFAULT_MOD_BITS = { shift: 1, ctrl: 2, alt: 4, altgr: 8, super: 16 }
+
+var _boards = {}
+
+function _board(layoutName) {
+  var layout = Layouts.forXkb(layoutName)
+  if (!_boards[layout.id]) {
+    _boards[layout.id] = { layout: layout, cells: Layouts.cells(layout),
+                           names: Layouts.listNames(layout) }
+  }
+  return _boards[layout.id]
+}
+
+function _keyFilterAdmits(filter, mods, modBits) {
+  if (filter === "plain") return mods === 0
+  var bit = (modBits && modBits[filter]) || DEFAULT_MOD_BITS[filter]
+  if (!bit) return true
+  return (mods & bit) !== 0
+}
+
+function formatKeyShare(share, num) {
+  num = _num(num)
+  var pct = 100 * (share || 0)
+  if (pct <= 0) return "0%"
+  if (pct < 0.1) return "<" + num(0.1, 1) + "%"
+  return (pct < 10 ? num(pct, 1) : num(Math.round(pct))) + "%"
+}
+
+// Intensity is sqrt(count / busiest drawn key): Space alone can be a fifth
+// of all presses, and a linear ramp left every letter near the floor. The
+// legend inverts it, so each of its five steps names the count it shades.
+function keyHeatmapView(heatmap, filter, topCount, num) {
+  num = _num(num)
+  var board = _board(heatmap && heatmap.layout)
+  var keys = heatmap && Array.isArray(heatmap.keys) ? heatmap.keys : []
+  var modBits = heatmap && heatmap.mod_bits
+  var counts = {}
+  var total = 0
+  for (var i = 0; i < keys.length; i++) {
+    var entry = keys[i]
+    var count = Number(entry.count) || 0
+    if (count <= 0 || !_keyFilterAdmits(filter, Number(entry.mods) || 0, modBits)) continue
+    counts[entry.name] = (counts[entry.name] || 0) + count
+    total += count
+  }
+
+  function listName(name) {
+    return board.names[name] || String(name || "").replace(/^KEY_/, "")
+  }
+
+  var busiest = 0
+  for (var c = 0; c < board.cells.length; c++) {
+    busiest = Math.max(busiest, counts[board.cells[c].key] || 0)
+  }
+  var cells = []
+  for (var d = 0; d < board.cells.length; d++) {
+    var cell = board.cells[d]
+    var n = counts[cell.key] || 0
+    cells.push({
+      key: cell.key, label: cell.label, x: cell.x, y: cell.y, w: cell.w,
+      joinBelow: cell.joinBelow, count: n,
+      intensity: busiest > 0 ? Math.sqrt(n / busiest) : 0,
+      hover: listName(cell.key) + " · " + num(n) + (n === 1 ? " press" : " presses")
+        + (total > 0 ? " · " + formatKeyShare(n / total, num) : ""),
+    })
+  }
+
+  var legend = []
+  if (busiest > 0) {
+    for (var s = 0; s <= 4; s++) {
+      var t = s / 4
+      legend.push({ intensity: t,
+                    label: compactCount(Math.max(1, Math.round(busiest * t * t)), num) })
     }
-    return total > 0 ? (100 * kb / total) : null
   }
 
-  var olderPct = halfPct(older)
-  var recentPct = halfPct(recent)
-  if (olderPct === null || recentPct === null) return null
+  var names = Object.keys(counts)
+  names.sort(function(a, b) { return counts[b] - counts[a] || (a < b ? -1 : a > b ? 1 : 0) })
+  var top = []
+  for (var k = 0; k < names.length && k < (topCount || 10); k++) {
+    top.push({ name: names[k], label: listName(names[k]),
+               share: formatKeyShare(counts[names[k]] / total, num) })
+  }
 
-  var delta = recentPct - olderPct
-  var direction = "flat"
-  if (delta >= 5) direction = "up"
-  else if (delta <= -5) direction = "down"
-  return { direction: direction, olderPct: olderPct, recentPct: recentPct }
+  return { cells: cells, top: top, total: total, legend: legend,
+           layoutName: board.layout.name,
+           units: board.layout.units, rows: board.layout.rows.length }
 }
 
-function formatAppLaunchTrendCaption(trend) {
-  if (trend === null || trend === undefined) return ""
-  var o = Math.round(trend.olderPct), r = Math.round(trend.recentPct)
-  if (trend.direction === "up") return "↑ leaning on shortcuts more (" + o + "% → " + r + "%)"
-  if (trend.direction === "down") return "↓ leaning on shortcuts less (" + o + "% → " + r + "%)"
-  return "steady (~" + r + "% via shortcut)"
+function formatKeyTotal(total, filter, num) {
+  num = _num(num)
+  var presses = total > 0
+    ? num(total) + (total === 1 ? " press" : " presses")
+    : "No presses"
+  if (filter === "plain") return presses + " without modifiers"
+  for (var i = 0; i < KEY_FILTERS.length; i++) {
+    if (KEY_FILTERS[i].value === filter && filter !== "all") {
+      return presses + " with " + KEY_FILTERS[i].label
+    }
+  }
+  return total > 0 ? presses : "No key presses recorded yet"
+}
+
+// Every keyboard seen in the window, plus the selected one if this window
+// has not seen it, so the selection can always be read and undone.
+function keyDeviceOptions(heatmap, selected) {
+  var options = [{ value: "", label: "All keyboards" }]
+  var devices = heatmap && Array.isArray(heatmap.devices) ? heatmap.devices : []
+  var seen = false
+  for (var i = 0; i < devices.length; i++) {
+    var name = String(devices[i].name || "")
+    if (!name) continue
+    if (name === selected) seen = true
+    options.push({ value: name, label: name })
+  }
+  if (selected && !seen) options.push({ value: selected, label: selected })
+  return options
 }
