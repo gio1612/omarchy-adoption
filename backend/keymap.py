@@ -74,9 +74,7 @@ def _geometry(rows: int, cols: int) -> dict[tuple[int, int], tuple]:
     return {(r, c): (float(c), float(r), 1, 1, 0) for r in range(rows) for c in range(cols)}
 
 
-def _where(position: tuple | None) -> str:
-    if position is None:
-        return "a key"
+def _where(position: tuple) -> str:
     x, y = position[0], position[1]
     side = "left" if x < _MIDLINE_X else "right"
     return f"{side} thumb" if y >= _THUMB_ROW_Y else f"{side} hand"
@@ -242,6 +240,10 @@ _SHORTEN = (
     (r"^Focus on (\w+) window$", r"Focus \1"),
     (r"^Swap window (?:to the )?(\w+)$", r"Swap \1"),
     (r"^Minimize window.*", "Minimize"),
+    (r"^Close window$", "Close"),
+    (r"^scratchpad$", "Scratch"),
+    (r"^Keybindings$", "Keys"),
+    (r"^(\w+) menu$", r"\1"),
     (r"^window floating/tiling$", "Float"),
     (r"^Previous\b", "Prev"),
     (r"\b(?:left)\b", "←"), (r"\b(?:right)\b", "→"),
