@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
@@ -26,8 +27,16 @@ BarWidget {
   }
 
   readonly property string windowKey: Fmt.windowFor(root.setting("window", "Today")).key
+  readonly property string vialLayout: String(root.setting("vialLayout", "") || "")
   readonly property var label: Fmt.barLabel(client.connected, client.lastStats,
-                                            Commons.I18n.formatNumber)
+                                            Commons.I18n.formatNumber, root.vialLayout !== "")
+
+  // Right-click opens the panel on the Corne layers, when there are any.
+  function openLayers() {
+    var panel = panelLoader.item as StatsPanel
+    if (panel && root.vialLayout !== "") panel.tab = "layers"
+    root.toggle()
+  }
 
   // The panel's window buttons write the same setting the settings panel
   // edits. Applied locally first so the panel follows the click; the
@@ -61,7 +70,33 @@ BarWidget {
     dimmed: root.label.status === "offline"
     active: root.label.status === "blocked"
 
-    onPressed: function(b) { if (b === Qt.LeftButton) root.toggle() }
+    onPressed: function(b) {
+      if (b === Qt.LeftButton) root.toggle()
+      else if (b === Qt.RightButton) root.openLayers()
+    }
+  }
+
+  // The keyboard share as a 2 px meter under the label. Drawn only: input
+  // stays on the WidgetButton.
+  Rectangle {
+    id: meter
+    visible: root.label.frac >= 0 && !(root.bar && root.bar.vertical)
+    anchors.horizontalCenter: parent.horizontalCenter
+    anchors.bottom: parent.bottom
+    anchors.bottomMargin: Style.space(4)
+    width: button.labelWidth
+    height: Style.space(2)
+    color: Util.alpha(Commons.Color.muted, 0.45)
+
+    Rectangle {
+      width: Math.round(parent.width * Math.max(0, root.label.frac))
+      height: parent.height
+      color: root.label.frac < 0.5 ? Commons.Color.warning : meterTokens.signal
+    }
+  }
+
+  Tokens {
+    id: meterTokens
   }
 
   Loader {
@@ -73,7 +108,7 @@ BarWidget {
         bar: root.bar
         moduleName: root.moduleName
         backend: client
-        vialLayout: String(root.setting("vialLayout", "") || "")
+        vialLayout: root.vialLayout
         onWindowSelected: function(key) { root.selectWindow(key) }
       }
     }
