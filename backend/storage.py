@@ -13,6 +13,7 @@ Navigation and launch counts made by the version-1 model are kept under a
 from __future__ import annotations
 
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -167,6 +168,25 @@ def migrate(conn: sqlite3.Connection) -> int:
     return ran
 
 
+BUSY_TIMEOUT_S = 2.0
+
+
+def enable_wal(conn: sqlite3.Connection, timeout: float = BUSY_TIMEOUT_S) -> None:
+    """Switches the database to WAL. The switch takes an exclusive lock and
+    SQLite fails it at once, without its busy handler, while another process
+    has the database open (setup.sh's self-test while the service starts),
+    so it is retried until `timeout`."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 # ----------------------------------------------------------------- storage
 
 class Storage:
@@ -175,8 +195,8 @@ class Storage:
         # thread behind one lock, so sqlite sees more than one thread but
         # never concurrent use.
         self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA busy_timeout=2000")
+        self._conn.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_S * 1000)}")
+        enable_wal(self._conn)
         migrate(self._conn)
         self._closed = False
 
