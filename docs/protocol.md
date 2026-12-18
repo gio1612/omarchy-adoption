@@ -33,6 +33,7 @@ history (as `null`) and records. Typing and cheatsheet are not affected.
 | `history` | `days` 1–90 (default 14) | `{days, since, mouse_weight, series: [day...]}`, oldest first, one entry per calendar day |
 | `records` | none | see below |
 | `key_heatmap` | `window` (default `all`), `device` (string, optional) | `{window, device, devices: [{name, count}], total, keys: [{code, name, mods, count}], mod_bits: {shift:1, ctrl:2, alt:4, altgr:8, super:16}, layout}` |
+| `keymap` | `path` (required, absolute, ends in `.vil`) | see below |
 | `get_log` | `limit` 1–400 (default 120) | `{logging_enabled, total, lines}` |
 | `set_logging` | `enabled` (JSON boolean only) | `{logging_enabled}` |
 | `set_mouse_weight` | `value` 0.1–10 (number) | `{mouse_weight}` |
@@ -91,3 +92,43 @@ Any key may be absent when no day qualifies. A burst qualifies with at least 50
 keystrokes; a keyboard day with at least 20 attributed nav episodes on or after
 `since`; a launch day with at least 5 launches on or after `since`. Shares use
 `mouse_weight` like `stats`.
+
+### `keymap` result
+
+The layer cheat sheet: the Vial layout file at `path`, read and interpreted. Request
+only, never pushed; nothing from it is stored.
+
+```json
+{
+  "source": "/home/me/layouts/board.vil", "generated": "2026-12-17", "layout": "latam",
+  "geometry": [{"row": 3, "col": 4, "x": 5.1, "y": 4.42, "w": 1, "h": 1, "r": 15}],
+  "layers": [
+    {"index": 0, "name": "Base", "role": "base", "held_by": null, "keys": [
+      {"row": 3, "col": 4, "label": "Space", "detail": "hold: Nav", "kind": "layer", "holds": 1}]},
+    {"index": 4, "name": "Win", "role": "win", "held_by": "left thumb", "keys": [
+      {"row": 0, "col": 1, "label": "WS 1", "detail": "Super+1", "kind": "wm",
+       "description": "Switch to workspace 1"}]}
+  ]
+}
+```
+
+- `generated` is the local day the file was last written. `layout` is the OS layout the
+  symbol legends follow (`latam` or `us`; any other xkb layout reads as `us`).
+- `geometry` places every key the layers use, in key units; `r` is a rotation in degrees
+  about the key's centre. A 4 x 12 matrix is drawn as the Corne, anything else as a grid.
+- A layer with no key that does something (only `KC_NO` / `KC_TRNS`) is left out, and so
+  is every `KC_NO` / `KC_TRNS` key. `role` is what most of a layer's keys do (`base`,
+  `win`, `nav`, `sym`, `num`, `mouse`, `alpha`, `edit`) and gives the default `name`.
+  `held_by` is the tap legend of the key that holds it (`"Space"`), or where a plain
+  layer key sits (`"left thumb"`).
+- `kind` is one of `alpha`, `sym`, `num`, `fn`, `mod`, `layer`, `nav`, `edit`, `wm`, `app`,
+  `mouse`, `empty`. A layer key carries `holds`, the layer index.
+- A chord Hyprland binds (from `hyprctl binds -j`) reads as the bind's description,
+  shortened, in `label`, the full one in `description`, and the chord in `detail`.
+- The file is read again when its modification time or size changes, or when Hyprland's
+  binds are reloaded. A file that is missing, not a regular file, over 1 MiB, or not a
+  Vial layout is a `keymap_unavailable` error.
+
+`keymap` was added to version 2 without a version bump: no existing request or result
+changed, and a panel that predates it never sends it. A newer panel talking to an older
+daemon gets `unknown_command` and shows it as the section's one-line error.

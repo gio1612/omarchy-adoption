@@ -33,13 +33,14 @@ Front end (QML, loaded by the Omarchy shell):
 |---|---|
 | `BarWidget.qml` | manifest entry point; bar glyph + keyboard-nav %, tooltip, the `window` enum setting, owns the BackendClient |
 | `BackendClient.qml` | protocol v2 JSON-lines client with backoff + request bookkeeping; holds the current window |
-| `StatsPanel.qml` | popup composition: header window buttons, status banner, adoption, trend, typing, keys, bests, diagnostics |
+| `StatsPanel.qml` | popup composition: header window buttons, status banner, adoption, trend, typing, keys, layers, bests, diagnostics |
 | `StatusBanner.qml` | the one status message: daemon offline, input blocked, or no data |
 | `StatTile.qml` | headline number with its delta vs the previous period and a count caption |
 | `Sparkline.qml` | WPM trend canvas on a fixed floor |
 | `TrendBars.qml` | per-day keyboard-share bars with a 50% guide |
 | `KeyHeatmap.qml` | per-key heatmap: board, legend, modifier chips, keyboard selector, top 10 |
 | `KeyboardLayouts.js` | key-legend tables (US ANSI default, LatAm ISO), picked by the daemon's `layout` |
+| `CorneLayers.qml` | layer cheat sheet: layer selector, all layers on one board or one layer at a time, hover line |
 | `RecordsList.qml` | personal-best cards |
 | `AuditLogSection.qml` | collapsed Diagnostics: input health, audit toggle, virtualized log tail |
 | `StatsFormat.js` | pure formatting/derivation helpers; tested by `node --test tests/js/` |
@@ -59,6 +60,7 @@ Back end (`backend/*.py`):
 | `nav_attrib.py` | `NavAttribution`: navigation episodes and app launches, attributed to their cause |
 | `wpm.py` | typing bursts |
 | `key_counts.py` | `KeyCounter` (presses per device, code, modifiers), key names |
+| `keymap.py` | reads a Vial `.vil` into the `keymap` result: labels per OS layout, Hyprland bind descriptions, layer names, Corne geometry; `KeymapCache` |
 | `metrics.py` | `METRICS` registry and the formulas: `typing_wpm`, `split_pct`, `burst_counts` |
 | `storage.py` | `daily_counts` + `key_counts`, migrations (`PRAGMA user_version`), stats/history/records reads |
 | `audit_log.py` | the Debug Audit ring, in memory only |
@@ -76,6 +78,7 @@ Tools (`tools/`):
 |---|---|
 | `smoke_daemon.py` | boots the real daemon on a real socket and checks shutdown |
 | `key_heatmap.py` | exports `key_heatmap` from the running daemon as JSON or CSV (stdlib only) |
+| `keymap_cheatsheet.py` | prints `backend/keymap.py`'s reading of a `.vil` as JSON, with live `hyprctl` binds |
 | `lint-qml.sh`, `check-version.sh` | the QML and version gates under "Checks" |
 
 ## Critical: this project has THREE copies
@@ -203,6 +206,11 @@ has a `.venv`.
 - **`key_heatmap` is request-only.** It is never pushed: a write of key counts
   alone returns False from `Storage.write`, so typing does not push stats every
   two seconds.
+- **`keymap` reads a config file, never input.** The panel polls it every 10 s
+  while the section is open; the daemon answers from `KeymapCache` until the
+  file's mtime or size, the layout, or `Daemon.hypr_binds` changes, and
+  `BackendClient` drops an answer equal to the last one so the board is not
+  rebuilt. Nothing from it is stored.
 - **Tests use public seams.** `ruff` selects `SLF`: tests and tools drive the
   daemon through `handle_request`, `handle_event`, `flush`, `push_stats`,
   `load_binds`, and the reader through `attach`, `feed`, `forget`.

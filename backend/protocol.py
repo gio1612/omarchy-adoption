@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -68,6 +69,16 @@ def _optional_text(value: Any) -> str | None:
     return value
 
 
+def _vil_path(value: Any) -> str:
+    # Only the shape is checked here, on the event loop; whether it is a
+    # readable regular file under the size cap is keymap.read_vil's job, on
+    # a worker thread.
+    if (not isinstance(value, str) or not os.path.isabs(value) or "\0" in value
+            or len(value) > 4096 or not value.lower().endswith(".vil")):
+        raise ValueError("must be an absolute path to a .vil file")
+    return os.path.normpath(value)
+
+
 _REQUIRED = object()
 
 # command -> {param: (default or _REQUIRED, parser)}
@@ -77,6 +88,7 @@ _PARAMS: dict[str, dict[str, tuple[Any, Callable[[Any], Any]]]] = {
     "history": {"days": (14, _integer(1, 90))},
     "records": {},
     "key_heatmap": {"window": ("all", _window), "device": (None, _optional_text)},
+    "keymap": {"path": (_REQUIRED, _vil_path)},
     "get_log": {"limit": (120, _integer(1, 400))},
     "set_logging": {"enabled": (_REQUIRED, _boolean)},
     "set_mouse_weight": {"value": (_REQUIRED, _number(0.1, 10.0))},

@@ -30,6 +30,9 @@ Item {
   property var lastRecords: null
   property var lastHistory: null
   property var lastKeyHeatmap: null
+  property var lastKeymap: null
+  property string lastKeymapError: ""
+  property string lastKeymapText: ""
   property var lastLog: []
   property int lastLogTotal: 0
   property int reconnectAttempt: 0
@@ -138,6 +141,31 @@ Item {
     if (device) fields.device = String(device)
     sendCommand("key_heatmap", fields, function(ok, result) {
       root.lastKeyHeatmap = ok && result ? result : null
+    })
+  }
+
+  // The layer cheat sheet of the .vil at `path`; empty clears it. The panel
+  // polls this, and a fresh object would rebuild every key on the board, so
+  // an answer with the same content as the last one is dropped.
+  function requestKeymap(path) {
+    if (!path) {
+      root.lastKeymap = null
+      root.lastKeymapText = ""
+      root.lastKeymapError = ""
+      return
+    }
+    sendCommand("keymap", { path: String(path) }, function(ok, result, error) {
+      if (!ok || !result) {
+        root.lastKeymap = null
+        root.lastKeymapText = ""
+        root.lastKeymapError = error || "request failed"
+        return
+      }
+      root.lastKeymapError = ""
+      var text = JSON.stringify(result)
+      if (text === root.lastKeymapText) return
+      root.lastKeymapText = text
+      root.lastKeymap = result
     })
   }
 

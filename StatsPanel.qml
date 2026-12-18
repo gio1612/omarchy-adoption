@@ -45,6 +45,12 @@ Panel {
   readonly property var keyDeviceOptions: Fmt.keyDeviceOptions(backend.lastKeyHeatmap, keyDevice)
   readonly property bool hasKeys: backend.connected && keyView.total > 0
 
+  // The Vial layout the cheat sheet reads (the `vialLayout` setting); empty
+  // hides the section.
+  property string vialLayout: ""
+  property bool layersOpen: true
+  readonly property var keymapView: Fmt.keymapView(backend.lastKeymap)
+
   property bool diagnosticsOpen: false
   readonly property int auditLogLimit: 120
 
@@ -60,6 +66,7 @@ Panel {
 
   onOpenedChanged: refresh()
   onKeyDeviceChanged: if (opened) backend.requestKeyHeatmap(keyDevice)
+  onVialLayoutChanged: backend.requestKeymap(vialLayout)
 
   Connections {
     target: root.backend
@@ -351,6 +358,40 @@ Panel {
           }
 
           PanelSeparator {
+            visible: layersSection.visible
+            foreground: root.barForeground
+          }
+
+          // Layer cheat sheet, from the configured Vial layout.
+          Column {
+            id: layersSection
+            width: parent.width
+            visible: root.backend.connected && root.vialLayout !== ""
+            spacing: Style.spacing.lg
+
+            Button {
+              width: parent.width
+              leftAlign: true
+              text: "Corne layers"
+              iconText: root.layersOpen ? Fmt.GLYPH.expand : Fmt.GLYPH.collapse
+              iconSize: Style.font.bodySmall
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              onClicked: root.layersOpen = !root.layersOpen
+            }
+
+            CorneLayers {
+              width: parent.width
+              visible: root.layersOpen
+              view: root.keymapView
+              error: root.backend.lastKeymapError
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+            }
+          }
+
+          PanelSeparator {
             visible: records.visible
             foreground: root.barForeground
           }
@@ -424,6 +465,16 @@ Panel {
         }
       }
     }
+  }
+
+  // Re-read the layout while the cheat sheet is on screen, so a layout saved
+  // from Vial shows up within one tick. The first tick is the fetch.
+  Timer {
+    interval: 10000
+    running: root.opened && root.layersOpen && root.backend.connected && root.vialLayout !== ""
+    repeat: true
+    triggeredOnStart: true
+    onTriggered: root.backend.requestKeymap(root.vialLayout)
   }
 
   // Tail the audit log only while it is on screen and logging is on. The

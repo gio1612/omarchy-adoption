@@ -446,3 +446,152 @@ function keyDeviceOptions(heatmap, selected) {
   if (selected && !seen) options.push({ value: selected, label: selected })
   return options
 }
+
+// ------------------------------------------------------ layer cheat sheet
+
+// How each layer role is drawn: its hue in degrees (-1 is the theme's muted
+// grey) and, for the roles whose line sits above the base legend in the
+// all-layers picture, their order there. A role not listed, or a second
+// layer with a role already drawn, takes the next spare hue and goes below.
+var LAYER_ROLES = {
+  win: { hue: 175, above: 0 },
+  nav: { hue: 25, above: 1 },
+  sym: { hue: 280 },
+  num: { hue: 215 },
+  mouse: { hue: -1 },
+}
+var SPARE_HUES = [330, 95, 50, 250, 140]
+
+function _keyHover(layerName, key) {
+  return layerName + ": " + (key.description || key.label)
+    + (key.detail ? " (" + key.detail + ")" : "")
+}
+
+function _wrappable(chord) {
+  return String(chord).replace(/\+(?=.)/g, "+\u200b")
+}
+
+function _spareHue(used) {
+  for (var i = 0; i < SPARE_HUES.length; i++) if (!used[SPARE_HUES[i]]) return SPARE_HUES[i]
+  return SPARE_HUES[0]
+}
+
+// One line per layer for the key at `at`: what that layer puts there, blank
+// where it puts nothing, the base legend again, or the key holds a layer.
+function _layerLines(layers, at, baseKey, held) {
+  var lines = []
+  for (var i = 0; i < layers.length; i++) {
+    var key = layers[i].keys[at]
+    var show = !held && key && !(baseKey && key.label === baseKey.label)
+    lines.push({ text: show ? key.label : "", hue: layers[i].hue })
+  }
+  return lines
+}
+
+// The rotated key's half extents, in key units.
+function _halfExtents(g) {
+  var t = Math.abs(Number(g.r) || 0) * Math.PI / 180
+  return { w: (g.w * Math.cos(t) + g.h * Math.sin(t)) / 2,
+           h: (g.w * Math.sin(t) + g.h * Math.cos(t)) / 2 }
+}
+
+// The `keymap` result (docs/protocol.md) drawn two ways. `allCells`: one cell
+// per key with the base legend, one line per layer (`top` above it, `bottom`
+// below, the same layers in the same order on every key) and, on a key that
+// holds a layer, that layer's hue. `layerCells[index]`: the keys of one
+// layer. Positions are key units from the board's top-left corner.
+function keymapView(keymap) {
+  var view = { ok: false, units: 1, rows: 1, options: [], legend: [], layers: {},
+               allCells: [], layerCells: {}, source: "" }
+  var layers = keymap && Array.isArray(keymap.layers) ? keymap.layers : []
+  var geometry = keymap && Array.isArray(keymap.geometry) ? keymap.geometry : []
+  if (layers.length === 0 || geometry.length === 0) return view
+
+  var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (var g = 0; g < geometry.length; g++) {
+    var half = _halfExtents(geometry[g])
+    var cx = geometry[g].x + geometry[g].w / 2, cy = geometry[g].y + geometry[g].h / 2
+    minX = Math.min(minX, cx - half.w); maxX = Math.max(maxX, cx + half.w)
+    minY = Math.min(minY, cy - half.h); maxY = Math.max(maxY, cy + half.h)
+  }
+
+  var usedHues = {}
+  var drawn = []
+  var base = null
+  for (var i = 0; i < layers.length; i++) {
+    var layer = layers[i]
+    var keys = {}
+    for (var k = 0; k < layer.keys.length; k++) {
+      keys[layer.keys[k].row + ":" + layer.keys[k].col] = layer.keys[k]
+    }
+    var entry = { index: layer.index, name: layer.name, heldBy: layer.held_by || "",
+                  keys: keys, hue: -1, above: -1 }
+    if (layer.index === 0) {
+      base = entry
+    } else {
+      var role = LAYER_ROLES[layer.role]
+      if (role && !usedHues[role.hue]) {
+        entry.hue = role.hue
+        entry.above = role.above === undefined ? -1 : role.above
+      } else {
+        entry.hue = _spareHue(usedHues)
+      }
+      usedHues[entry.hue] = true
+    }
+    view.layers[layer.index] = entry
+    view.options.push({ value: String(layer.index), label: layer.name })
+    if (layer.index !== 0) {
+      drawn.push(entry)
+      view.legend.push({ hue: entry.hue,
+                         text: entry.name + (entry.heldBy ? " · " + entry.heldBy : "") })
+    }
+  }
+  view.options.unshift({ value: "all", label: "All" })
+  var above = drawn.filter(function(l) { return l.above >= 0 })
+                   .sort(function(a, b) { return a.above - b.above })
+  var below = drawn.filter(function(l) { return l.above < 0 })
+
+  for (var c = 0; c < geometry.length; c++) {
+    var pos = geometry[c]
+    var at = pos.row + ":" + pos.col
+    var baseKey = base ? base.keys[at] : undefined
+    var held = baseKey && baseKey.holds !== undefined ? view.layers[baseKey.holds] : undefined
+    var place = { x: pos.x - minX, y: pos.y - minY, w: pos.w, h: pos.h, r: Number(pos.r) || 0 }
+    var hover = []
+    for (var h = 0; h < layers.length; h++) {
+      var shown = view.layers[layers[h].index]
+      if (shown.keys[at]) hover.push(_keyHover(shown.name, shown.keys[at]))
+    }
+    view.allCells.push({
+      x: place.x, y: place.y, w: place.w, h: place.h, r: place.r,
+      base: baseKey ? baseKey.label : "",
+      held: !!held, heldHue: held ? held.hue : -1,
+      heldText: !held ? "" : baseKey.label === held.name ? "hold" : held.name,
+      top: _layerLines(above, at, baseKey, held), bottom: _layerLines(below, at, baseKey, held),
+      hover: hover.join(" · "),
+    })
+    for (var n = 0; n < layers.length; n++) {
+      var own = view.layers[layers[n].index]
+      var key = own.keys[at]
+      var cells = view.layerCells[own.index] || (view.layerCells[own.index] = [])
+      var holding = !!held && held.index === own.index
+      cells.push({
+        x: place.x, y: place.y, w: place.w, h: place.h, r: place.r,
+        // A chord may wrap after any "+" on a narrow key.
+        label: key ? _wrappable(key.label) : holding ? baseKey.label : "",
+        detail: key ? _wrappable(key.detail) : holding ? "held" : "",
+        holding: holding, hue: own.hue,
+        hover: key ? _keyHover(own.name, key) : holding ? "Hold " + baseKey.label : "",
+      })
+    }
+  }
+
+  view.ok = true
+  view.units = maxX - minX
+  view.rows = maxY - minY
+  view.above = above.length
+  view.below = below.length
+  view.source = String(keymap.source || "").replace(/^.*\//, "")
+    + (keymap.generated ? " · " + keymap.generated : "")
+  return view
+}
