@@ -31,18 +31,22 @@ Front end (QML, loaded by the Omarchy shell):
 
 | File | Role |
 |---|---|
-| `BarWidget.qml` | manifest entry point; bar glyph + keyboard-nav %, tooltip, the `window` enum setting, owns the BackendClient |
-| `BackendClient.qml` | protocol v2 JSON-lines client with backoff + request bookkeeping; holds the current window |
-| `StatsPanel.qml` | popup composition: header window buttons, status banner, adoption, trend, typing, keys, layers, bests, diagnostics |
+| `BarWidget.qml` | manifest entry point; bar glyph + keyboard-nav % with a 2 px meter, tooltip, the `window` and `vialLayout` settings, right-click opens Layers; owns the BackendClient |
+| `BackendClient.qml` | protocol v2 JSON-lines client with backoff + request bookkeeping; holds the current window and the in-flight `key_heatmap` count |
+| `StatsPanel.qml` | popup composition: header (window buttons, or the layout file on Layers), four tab tiles, the selected tab's body, the footer with the Diagnostics view; owns the memoized views and both polls |
+| `TabTile.qml` | one scoreboard tile: label, number, delta, caption; selects its tab |
+| `HabitsTab.qml` | keyboard-navigation hero, app-launch and SUPER+K cards, per-day trend |
+| `TypingTab.qml` | WPM hero with the sparkline, burst cells, personal best |
+| `KeysTab.qml` | keyboard selector, modifier filter, heatmap, top keys, per-keyboard split |
+| `CorneLayers.qml` | Layers tab: layer chips, one layer on the Corne board, kind legend, hover readout with the key on every layer |
 | `StatusBanner.qml` | the one status message: daemon offline, input blocked, or no data |
-| `StatTile.qml` | headline number with its delta vs the previous period and a count caption |
-| `Sparkline.qml` | WPM trend canvas on a fixed floor |
-| `TrendBars.qml` | per-day keyboard-share bars with a 50% guide |
-| `KeyHeatmap.qml` | per-key heatmap: board, legend, modifier chips, keyboard selector, top 10 |
+| `Sparkline.qml` | WPM trend canvas with burst bars and an average guide |
+| `TrendBars.qml` | per-day keyboard-share bars with a 50% guide and SUPER+K markers |
+| `KeyHeatmap.qml` | the per-key heatmap board |
 | `KeyboardLayouts.js` | key-legend tables (US ANSI default, LatAm ISO), picked by the daemon's `layout` |
-| `CorneLayers.qml` | layer cheat sheet: layer selector, all layers on one board or one layer at a time, hover line |
-| `RecordsList.qml` | personal-best cards |
-| `AuditLogSection.qml` | collapsed Diagnostics: input health, audit toggle, virtualized log tail |
+| `SplitBar.qml`, `DashedRule.qml`, `PanelText.qml` | a two-part bar, a dashed line, caption text |
+| `Tokens.qml` | panel colours derived from the theme: signal, good, bad, caution, layer hues |
+| `AuditLogSection.qml` | Diagnostics: audit toggle, virtualized log tail |
 | `StatsFormat.js` | pure formatting/derivation helpers; tested by `node --test tests/js/` |
 
 Back end (`backend/*.py`):
@@ -92,8 +96,8 @@ Edits in this repo do **NOT** reach the running plugin by themselves:
 | 3 | `~/.local/lib/omarchy-adoption-tracker/` | where the systemd service runs `daemon.py` |
 
 ```sh
-bash scripts/deploy.sh            # sync #1 -> #2 + #3, restart daemon, reload shell
-bash scripts/deploy.sh --no-shell # skip the shell reload
+bash scripts/deploy.sh            # sync #1 -> #2 + #3, restart daemon, restart shell
+bash scripts/deploy.sh --no-shell # skip the shell restart
 bash scripts/deploy.sh --dry-run  # preview, change nothing
 ```
 
@@ -101,7 +105,10 @@ bash scripts/deploy.sh --dry-run  # preview, change nothing
 `scripts/setup.sh --update` for #3: the same idempotent install step a user's
 `setup.sh` runs (mirror `backend/*.py`, venv when requirements change, unit
 from `systemd/*.service` with its `@...@` paths filled in), then a restart if
-the service is enabled.
+the service is enabled. When a QML, JS or manifest file changed it restarts
+the shell (`omarchy restart shell`): a plugin rescan, and even
+`omarchy-shell shell reloadPlugins`, has kept running the previous
+`StatsPanel.qml` after a deploy.
 
 **Never** hand-`cp` files into #2 or #3, and never edit them directly. Release
 flow is commit + push + tag; users install with `omarchy plugin add`.
@@ -206,8 +213,9 @@ has a `.venv`.
 - **`key_heatmap` is request-only.** It is never pushed: a write of key counts
   alone returns False from `Storage.write`, so typing does not push stats every
   two seconds.
-- **`keymap` reads a config file, never input.** The panel polls it every 10 s
-  while the section is open; the daemon answers from `KeymapCache` until the
+- **`keymap` reads a config file, never input.** The panel requests it on
+  connect (for the LAYERS tile) and polls it every 10 s while the Layers tab
+  is open; the daemon answers from `KeymapCache` until the
   file's mtime or size, the layout, or `Daemon.hypr_binds` changes, and
   `BackendClient` drops an answer equal to the last one so the board is not
   rebuilt. Nothing from it is stored.

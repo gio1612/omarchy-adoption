@@ -11,10 +11,11 @@
 # Copy 2 gets the QML, JS, JSON and backend files, with files this checkout
 # no longer has removed. Copy 3, the venv and the unit are updated by
 # `scripts/setup.sh --update`, which restarts the service when it is enabled.
-# Then the shell rescans its plugins.
+# Then, if a file the shell loads (QML, JS, manifest) changed, the shell is
+# restarted: a plugin rescan can keep running the previous QML.
 #
-#   bash scripts/deploy.sh            # deploy, restart the daemon, reload the shell
-#   bash scripts/deploy.sh --no-shell # skip the shell reload
+#   bash scripts/deploy.sh            # deploy, restart the daemon, restart the shell
+#   bash scripts/deploy.sh --no-shell # skip the shell restart
 #   bash scripts/deploy.sh --dry-run  # say what would happen, change nothing
 # ---------------------------------------------------------------------------
 set -euo pipefail
@@ -45,23 +46,34 @@ run() {
   fi
 }
 
-# Makes `dest` hold exactly the files of `src` that match `pattern`.
+widget_changed=false
+
+# Makes `dest` hold exactly the files of `src` that match `pattern`. With
+# `widget` as a fourth argument, a copied or removed file that differs from
+# what was there marks the widget as changed.
 mirror() {
-  local src=$1 dest=$2 pattern=$3 f
+  local src=$1 dest=$2 pattern=$3 widget=${4:-} f
   run install -d -m 755 -- "$dest"
   for f in "$src"/$pattern; do
+    if [[ -n $widget ]] && ! cmp -s -- "$f" "$dest/${f##*/}"; then
+      widget_changed=true
+    fi
     run install -m 644 -- "$f" "$dest/"
   done
   for f in "$dest"/$pattern; do
-    [[ -e "$src/${f##*/}" ]] || run rm -f -- "$f"
+    if [[ ! -e "$src/${f##*/}" ]]; then
+      [[ -n $widget ]] && widget_changed=true
+      run rm -f -- "$f"
+    fi
   done
 }
 
 missing=()
 
 if [[ -d $plugin_dir ]]; then
-  mirror "$source_root" "$plugin_dir" '*.qml'
-  mirror "$source_root" "$plugin_dir" '*.js'
+  mirror "$source_root" "$plugin_dir" '*.qml' widget
+  mirror "$source_root" "$plugin_dir" '*.js' widget
+  cmp -s -- "$source_root/manifest.json" "$plugin_dir/manifest.json" || widget_changed=true
   mirror "$source_root/backend" "$plugin_dir/backend" '*.py'
   mirror "$source_root/scripts" "$plugin_dir/scripts" '*.sh'
   mirror "$source_root/systemd" "$plugin_dir/systemd" '*.service'
@@ -78,13 +90,15 @@ else
   missing+=("daemon service $unit_file (bash scripts/setup.sh)")
 fi
 
-if $shell_reload; then
-  if command -v omarchy-shell >/dev/null 2>&1; then
-    run omarchy-shell shell rescanPlugins || true
-    echo "deploy: asked the Omarchy shell to rescan plugins"
-  else
-    echo "deploy: omarchy-shell not found -- skipped the shell reload"
-  fi
+if ! $shell_reload; then
+  :
+elif ! $widget_changed; then
+  echo "deploy: widget files unchanged -- the shell keeps running"
+elif command -v omarchy >/dev/null 2>&1; then
+  run omarchy restart shell || true
+  echo "deploy: restarted the Omarchy shell so it loads the new widget"
+else
+  echo "deploy: omarchy not found -- restart the shell to load the new widget"
 fi
 
 if (( ${#missing[@]} > 0 )); then

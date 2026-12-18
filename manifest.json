@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.gio1612.omarchy-adoption",
   "name": "Omarchy Adoption Tracker",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "author": "gio1612",
   "license": "MIT",
   "description": "Local-only typing speed, mouse-vs-keyboard navigation split, and SUPER+K cheatsheet usage. No content is ever stored, no network calls.",
@@ -35,7 +35,7 @@
         "type": "path",
         "label": "Vial layout file (.vil)",
         "defaultValue": "",
-        "description": "A layout saved from Vial. The panel shows every layer of it as a cheat sheet, and follows the file when you save it again. Leave empty to hide the section."
+        "description": "A layout saved from Vial. The panel shows every layer of it as a cheat sheet, and follows the file when you save it again. Leave empty to hide the Layers tab."
       }
     ]
   },

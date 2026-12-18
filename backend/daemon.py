@@ -49,7 +49,7 @@ from protocol import (
 )
 from storage import Batch, Storage, StorageClosed, day_key
 
-DAEMON_VERSION = "0.4.0"
+DAEMON_VERSION = "0.5.0"
 SLUG = "omarchy-adoption-tracker"
 
 FLUSH_INTERVAL_S = 2.0

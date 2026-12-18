@@ -145,8 +145,9 @@ The widget's `window` setting selects the displayed range: **Today**,
 **This week** (last 7 days), **This month** (last 30 days), or **All-time**.
 Today's numbers reset at local midnight by construction.
 
-Because each day resets, the panel also keeps a **Best of the best** list of
-all-time personal bests, each with the first day it was reached:
+Because each day resets, the panel also shows all-time personal bests, each
+with the first day it was reached: the fastest burst on the Typing tab, the
+two best days on the Habits tab.
 
 - Fastest typing burst (WPM), among bursts of at least 50 keystrokes, so a
   short flurry cannot set it
@@ -204,11 +205,11 @@ The `devices` list in the JSON output gives the keyboard names to pass to
 ## Layer cheat sheet
 
 Set the widget's **Vial layout file (.vil)** setting to a layout saved from
-Vial (File > Save current layout). The panel then shows a **Corne layers**
-section: "All" draws every layer on one picture, the base legend large and
-one coloured line per layer, with the key that holds a layer filled in its
-colour; a layer button shows that layer alone with the chord each key sends.
-Symbols follow your keyboard layout (Spanish Latin America or US), and a
+Vial (File > Save current layout). The panel then has a **Layers** tab, and
+right-clicking the bar widget opens it. A chip per layer shows that layer on
+the Corne with the chord each key sends; the key that holds a layer is filled
+in its colour, and clicking it opens that layer. Pointing at a key gives its
+full name, its chord, and what it is on every layer. Symbols follow your keyboard layout (Spanish Latin America or US), and a
 chord Hyprland binds reads as what the bind does (`Super+1` is "WS 1"). Save
 the file again and the panel follows within ten seconds. The file is only
 read; nothing from it is stored.
@@ -243,7 +244,8 @@ object per line, as specified in [`docs/protocol.md`](docs/protocol.md).
 
 ## Debug audit logging
 
-The panel has a **Debug Audit** toggle (default off) that turns on live,
+The panel's **Diagnostics** view (the button in its footer) has a
+**Debug Audit** toggle (default off) that turns on live,
 in-memory logging of input classification, so you can verify the tracker really
 is seeing your clicks, wheel scrolls, binds and keystrokes.
 
