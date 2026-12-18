@@ -35,6 +35,7 @@ from hypr_ipc import HyprSocketClient
 from hyprctl import fetch_binds, keyboard_layout
 from key_counts import key_name
 from keybinds import BindKind, BindMatcher
+from keymap import KeymapCache, KeymapError
 from modifiers import MOD_BITS
 from nav_attrib import NavAttribution
 from protocol import (
@@ -102,6 +103,10 @@ class Daemon:
         self.clients: dict[asyncio.StreamWriter, Client] = {}
         self._client_tasks: set[asyncio.Task] = set()
         self._binds_task: asyncio.Task | None = None
+        # The last usable `hyprctl binds -j`, which the layer cheat sheet
+        # reads descriptions from. Replaced, never mutated.
+        self.hypr_binds: list = []
+        self.keymaps = KeymapCache()
         self._db_lock = threading.Lock()
         self._stopping = False
 
@@ -155,12 +160,14 @@ class Daemon:
         for attempt, delay in enumerate((0.0, *BIND_RETRY_DELAYS_S), start=1):
             await asyncio.sleep(delay)
             try:
-                binds = BindMatcher.from_binds(await fetch_binds(self.hypr_client.signature))
+                raw = await fetch_binds(self.hypr_client.signature)
+                binds = BindMatcher.from_binds(raw)
             except (TimeoutError, OSError) as exc:
                 log.warning("loading binds failed (attempt %d): %s", attempt, exc)
                 continue
             if len(binds):
                 self.evdev_source.binds = binds
+                self.hypr_binds = raw
                 log.info("loaded %d bind(s)", len(binds))
                 return
             log.warning("hyprctl binds -j reported no binds (attempt %d)", attempt)
@@ -380,6 +387,14 @@ async def _cmd_key_heatmap(daemon: Daemon, client: Client, window: str,
     return heatmap
 
 
+async def _cmd_keymap(daemon: Daemon, client: Client, path: str) -> dict:
+    layout = await keyboard_layout(daemon.hypr_client.signature)
+    try:
+        return await asyncio.to_thread(daemon.keymaps.get, path, daemon.hypr_binds, layout)
+    except KeymapError as exc:
+        raise ProtocolError("keymap_unavailable", str(exc)) from None
+
+
 async def _cmd_get_log(daemon: Daemon, client: Client, limit: int) -> dict:
     return {"logging_enabled": daemon.audit.enabled, "total": len(daemon.audit),
             "lines": daemon.audit.tail(limit)}
@@ -403,6 +418,7 @@ _COMMANDS: dict[str, Callable[..., Awaitable[dict]]] = {
     "records": _cmd_records,
     "history": _cmd_history,
     "key_heatmap": _cmd_key_heatmap,
+    "keymap": _cmd_keymap,
     "get_log": _cmd_get_log,
     "set_logging": _cmd_set_logging,
     "set_mouse_weight": _cmd_set_mouse_weight,
