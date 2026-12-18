@@ -18,7 +18,8 @@
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "window": "Today"
+      "window": "Today",
+      "vialLayout": ""
     },
     "schema": [
       {
@@ -28,6 +29,13 @@
         "options": ["Today", "Week", "Month", "All"],
         "defaultValue": "Today",
         "description": "Period the bar and the panel show: today, the last 7 days, the last 30 days, or all time."
+      },
+      {
+        "key": "vialLayout",
+        "type": "path",
+        "label": "Vial layout file (.vil)",
+        "defaultValue": "",
+        "description": "A layout saved from Vial. The panel shows every layer of it as a cheat sheet, and follows the file when you save it again. Leave empty to hide the section."
       }
     ]
   },

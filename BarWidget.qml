@@ -73,6 +73,7 @@ BarWidget {
         bar: root.bar
         moduleName: root.moduleName
         backend: client
+        vialLayout: String(root.setting("vialLayout", "") || "")
         onWindowSelected: function(key) { root.selectWindow(key) }
       }
     }

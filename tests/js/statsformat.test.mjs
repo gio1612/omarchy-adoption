@@ -244,3 +244,66 @@ test("large counts are compacted", () => {
   assert.equal(Fmt.compactCount(345678), "346k")
   assert.equal(Fmt.compactCount(2500000), "2.5M")
 })
+
+// ------------------------------------------------------ layer cheat sheet
+
+const key = (row, col, label, extra = {}) => ({ row, col, label, detail: "", kind: "alpha", ...extra })
+const keymap = {
+  source: "/home/me/layouts/board.vil", generated: "2026-12-17", layout: "latam",
+  geometry: [
+    { row: 0, col: 1, x: 1.5, y: 1.375, w: 1, h: 1, r: 0 },
+    { row: 3, col: 4, x: 5.1, y: 4.42, w: 1, h: 1, r: 15 },
+  ],
+  layers: [
+    { index: 0, name: "Base", role: "base", held_by: null, keys: [
+      key(0, 1, "Q"), key(3, 4, "Space", { detail: "hold: Nav", kind: "layer", holds: 1 })] },
+    { index: 1, name: "Nav", role: "nav", held_by: "Space", keys: [key(0, 1, "New tab")] },
+    { index: 2, name: "Sym", role: "sym", held_by: "right thumb", keys: [key(0, 1, "Q")] },
+    { index: 4, name: "Win", role: "win", held_by: "left thumb", keys: [
+      key(0, 1, "WS 1", { detail: "Super+1", description: "Switch to workspace 1" })] },
+    { index: 5, name: "Nav 5", role: "nav", held_by: null, keys: [key(0, 1, "Home")] },
+  ],
+}
+
+test("the all-layers cell puts window and nav lines above the legend, the rest below", () => {
+  const view = Fmt.keymapView(keymap)
+  const q = view.allCells[0]
+  assert.equal(q.base, "Q")
+  same(q.top, [{ text: "WS 1", hue: 175 }, { text: "New tab", hue: 25 }])
+  // Sym repeats the base legend there, so its line stays blank.
+  same(q.bottom, [{ text: "", hue: 280 }, { text: "Home", hue: 330 }])
+  assert.equal(q.hover, "Base: Q · Nav: New tab · Sym: Q · "
+    + "Win: Switch to workspace 1 (Super+1) · Nav 5: Home")
+})
+
+test("a key that holds a layer takes its colour and says so", () => {
+  const space = Fmt.keymapView(keymap).allCells[1]
+  same({ held: space.held, heldHue: space.heldHue, heldText: space.heldText },
+       { held: true, heldHue: 25, heldText: "Nav" })
+  assert.ok(space.top.every(line => line.text === ""))
+})
+
+test("one layer at a time marks the key that holds it", () => {
+  const view = Fmt.keymapView(keymap)
+  same(view.layerCells[1].map(c => [c.label, c.detail, c.holding]),
+       [["New tab", "", false], ["Space", "held", true]])
+  same(view.layerCells[4].map(c => [c.label, c.detail]), [["WS 1", "Super+\u200b1"], ["", ""]])
+  same(view.options.map(o => o.value), ["all", "0", "1", "2", "4", "5"])
+  same(view.legend.map(l => l.text),
+       ["Nav · Space", "Sym · right thumb", "Win · left thumb", "Nav 5"])
+  assert.equal(view.source, "board.vil · 2026-12-17")
+})
+
+test("the board spans the keys, rotated thumbs included", () => {
+  const view = Fmt.keymapView(keymap)
+  const t = 15 * Math.PI / 180
+  const half = (Math.cos(t) + Math.sin(t)) / 2
+  assert.ok(Math.abs(view.allCells[0].x - 0) < 1e-9)
+  assert.ok(Math.abs(view.units - (5.6 + half - 1.5)) < 1e-9)
+  assert.ok(Math.abs(view.rows - (4.92 + half - 1.375)) < 1e-9)
+})
+
+test("no keymap is an empty view", () => {
+  assert.equal(Fmt.keymapView(null).ok, false)
+  same(Fmt.keymapView({ layers: [], geometry: [] }).allCells, [])
+})
