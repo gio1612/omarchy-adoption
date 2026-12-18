@@ -96,8 +96,8 @@ Edits in this repo do **NOT** reach the running plugin by themselves:
 | 3 | `~/.local/lib/omarchy-adoption-tracker/` | where the systemd service runs `daemon.py` |
 
 ```sh
-bash scripts/deploy.sh            # sync #1 -> #2 + #3, restart daemon, reload shell
-bash scripts/deploy.sh --no-shell # skip the shell reload
+bash scripts/deploy.sh            # sync #1 -> #2 + #3, restart daemon, restart shell
+bash scripts/deploy.sh --no-shell # skip the shell restart
 bash scripts/deploy.sh --dry-run  # preview, change nothing
 ```
 
@@ -105,7 +105,10 @@ bash scripts/deploy.sh --dry-run  # preview, change nothing
 `scripts/setup.sh --update` for #3: the same idempotent install step a user's
 `setup.sh` runs (mirror `backend/*.py`, venv when requirements change, unit
 from `systemd/*.service` with its `@...@` paths filled in), then a restart if
-the service is enabled.
+the service is enabled. When a QML, JS or manifest file changed it restarts
+the shell (`omarchy restart shell`): a plugin rescan, and even
+`omarchy-shell shell reloadPlugins`, has kept running the previous
+`StatsPanel.qml` after a deploy.
 
 **Never** hand-`cp` files into #2 or #3, and never edit them directly. Release
 flow is commit + push + tag; users install with `omarchy plugin add`.
