@@ -35,6 +35,9 @@ Column {
   readonly property int keyGap: Math.max(1, Style.space(2))
   readonly property int keyPad: Math.max(1, Style.space(2))
   readonly property int lineHeight: Math.ceil(lineMetrics.height)
+  // What a long legend shrinks to before it is elided: above the key
+  // heatmap's floor (caption less 4).
+  readonly property int smallestText: Math.max(7, Style.font.caption - Style.space(3))
   readonly property int legendHeight: Math.ceil(legendMetrics.height)
   // Key height over key width, for each view.
   readonly property real stretch: unit <= 0 ? 1 : allLayers
@@ -316,16 +319,18 @@ Column {
   }
 
   // Up to two lines, broken between words, shrunk a little before eliding.
+  // Fit only shrinks a wrapped text to fit its height, so a single word is
+  // not wrapped, which lets it shrink to fit the key's width.
   component KeyText: Text {
     width: parent ? parent.width : 0
     textFormat: Text.PlainText
     horizontalAlignment: Text.AlignHCenter
     verticalAlignment: Text.AlignVCenter
-    wrapMode: Text.WordWrap
+    wrapMode: /[ \u200b]/.test(text) ? Text.WordWrap : Text.NoWrap
     maximumLineCount: 2
     elide: Text.ElideRight
     fontSizeMode: Text.Fit
-    minimumPixelSize: Style.font.caption - 2
+    minimumPixelSize: root.smallestText
     font.family: root.fontFamily
     font.pixelSize: Style.font.caption
   }
@@ -338,7 +343,7 @@ Column {
     verticalAlignment: Text.AlignVCenter
     elide: Text.ElideRight
     fontSizeMode: Text.HorizontalFit
-    minimumPixelSize: Style.font.caption - 2
+    minimumPixelSize: root.smallestText
     font.family: root.fontFamily
     font.pixelSize: Style.font.caption
   }
