@@ -9,11 +9,12 @@ import "StatsFormat.js" as Fmt
 // Panel.qml: qs.Ui exports a type called Panel, which BarWidget.qml would
 // then see twice.
 //
-// It reads the BackendClient directly and owns the requests only the panel
-// needs (records, history, key heatmap, audit log). Every number comes out
-// of StatsFormat.js. Scalars come from one statsView binding; arrays from
-// history, records and the heatmap are kept in their own properties, so a
-// stats push never hands a Repeater a fresh model.
+// A header, four pinned tiles that are both the scoreboard and the tabs
+// (Habits, Typing, Keys, Layers), the selected tab's body, and a footer
+// with the input health and the way into Diagnostics. It reads the
+// BackendClient directly and owns the requests only the panel needs.
+// Every number comes out of StatsFormat.js. Each derived value is one
+// property here, so a stats push never hands a Repeater a fresh model.
 Panel {
   id: root
 
@@ -25,38 +26,76 @@ Panel {
   signal windowSelected(string key)
 
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property string status: Fmt.panelStatus(backend.connected, backend.lastStats)
-  readonly property bool hasData: backend.connected && !!backend.lastStats
-                                  && !!backend.lastStats.has_data
-  readonly property var view: Fmt.statsView(backend.lastStats, Commons.I18n.formatNumber)
+  readonly property var num: Commons.I18n.formatNumber
 
-  readonly property var trendBars: Fmt.trendBars(backend.lastHistory)
+  Tokens {
+    id: theme
+    foreground: root.barForeground
+    fontFamily: root.fontFamily
+  }
+
+  // The selected tab, kept while the shell runs. Layers exists only with a
+  // Vial layout configured.
+  property string tab: "habits"
+  property bool diagnosticsOpen: false
+  property string vialLayout: ""
+  readonly property var tabs: vialLayout !== ""
+    ? ["habits", "typing", "keys", "layers"] : ["habits", "typing", "keys"]
+  readonly property string shownTab: tabs.indexOf(tab) >= 0 ? tab : "habits"
+  readonly property var tabNames: ({ habits: "Habits", typing: "Typing", keys: "Keys", layers: "Layers" })
+
+  readonly property string status: Fmt.panelStatus(backend.connected, backend.lastStats)
+  readonly property var view: Fmt.statsView(backend.lastStats, backend.lastRecords, num)
+  readonly property var trend: Fmt.trendView(backend.lastHistory)
   readonly property var spark: Fmt.sparkline(backend.lastHistory)
-  readonly property int historyDays: Fmt.historySeries(backend.lastHistory).length
-  readonly property string oldestDay: trendBars.length > 0 ? Fmt.shortDay(trendBars[0].day) : ""
-  readonly property var recordCards: Fmt.recordCards(backend.lastRecords, Commons.I18n.formatNumber)
+  readonly property var best: Fmt.bestBurst(backend.lastRecords, backend.lastStats, num)
+  readonly property var footer: Fmt.footerView(status, backend.lastStats ? backend.lastStats.input_health : null, num)
+  readonly property var health: Fmt.inputHealthView(backend.lastStats, num)
 
   // The modifier filter only reshapes the last answer; the keyboard filter
-  // is a new request.
+  // is a new request. While a request is out the board is empty.
   property string keyFilter: "all"
   property string keyDevice: ""
-  readonly property var keyView: Fmt.keyHeatmapView(backend.lastKeyHeatmap, keyFilter, 10,
-                                                    Commons.I18n.formatNumber)
+  readonly property bool keysPending: backend.keyHeatmapInFlight > 0
+  readonly property var shownHeatmap: keysPending ? null : backend.lastKeyHeatmap
+  readonly property var keyView: Fmt.keyHeatmapView(shownHeatmap, keyFilter, 10, num)
+  readonly property var allKeysView: keyFilter === "all" ? keyView
+    : Fmt.keyHeatmapView(shownHeatmap, "all", 1, num)
+  readonly property var keyHeadline: Fmt.keyHeadline(keyView.total, keyFilter, view.window, num, keysPending)
   readonly property var keyDeviceOptions: Fmt.keyDeviceOptions(backend.lastKeyHeatmap, keyDevice)
-  readonly property bool hasKeys: backend.connected && keyView.total > 0
+  readonly property var keyboardSplit: Fmt.keyboardSplit(shownHeatmap, num)
+  readonly property bool hasKeys: keyView.total > 0
 
-  // The Vial layout the cheat sheet reads (the `vialLayout` setting); empty
-  // hides the section.
-  property string vialLayout: ""
-  property bool layersOpen: true
   readonly property var keymapView: Fmt.keymapView(backend.lastKeymap)
+  readonly property bool layoutHeader: shownTab === "layers" && !diagnosticsOpen && backend.connected
+                                       && keymapView.ok && backend.lastKeymapError === ""
 
-  property bool diagnosticsOpen: false
-  readonly property int auditLogLimit: 120
+  readonly property var tiles: Fmt.tiles(view, status, {
+    total: shownHeatmap ? Number(shownHeatmap.total) || 0 : null,
+    top: allKeysView.top.length > 0 ? allKeysView.top[0] : null,
+    pending: keysPending,
+    corne: Fmt.corneShare(shownHeatmap),
+  }, {
+    show: vialLayout !== "",
+    ok: keymapView.ok,
+    error: backend.lastKeymapError !== "",
+    layers: keymapView.layers.length,
+    day: Fmt.layoutDay(keymapView.generated, new Date()),
+  }, num)
 
-  // Records and history change on a day boundary and the heatmap is a
-  // window-long aggregate: all three are fetched when the panel opens (or
-  // the daemon comes back while it is open), never on a stats push.
+  function selectTab(id) {
+    diagnosticsOpen = false
+    tab = id
+  }
+
+  function cycleTab(step) {
+    var at = tabs.indexOf(shownTab)
+    selectTab(tabs[(at + step + tabs.length) % tabs.length])
+  }
+
+  // Records, history and the heatmap change on a day boundary or are a
+  // window-long aggregate: fetched when the panel opens (or the daemon
+  // comes back while it is open), never on a stats push.
   function refresh() {
     if (!opened || !backend.connected) return
     backend.requestRecords()
@@ -70,36 +109,17 @@ Panel {
 
   Connections {
     target: root.backend
-    function onConnectedChanged() { root.refresh() }
+    function onConnectedChanged() {
+      // The LAYERS tile reads the layout even when its tab is closed.
+      if (root.backend.connected && root.vialLayout !== "") root.backend.requestKeymap(root.vialLayout)
+      root.refresh()
+    }
     function onWindowChanged() { if (root.opened) root.backend.requestKeyHeatmap(root.keyDevice) }
   }
 
-  component SectionHeader: Item {
-    id: sectionHeader
-    property string text: ""
-    property string note: ""
+  component Body: Column {
     width: parent ? parent.width : 0
-    height: Math.max(headerLabel.implicitHeight, noteLabel.implicitHeight)
-
-    PanelSectionHeader {
-      id: headerLabel
-      anchors.left: parent.left
-      anchors.verticalCenter: parent.verticalCenter
-      text: sectionHeader.text
-      foreground: root.barForeground
-      fontFamily: root.fontFamily
-    }
-
-    Text {
-      id: noteLabel
-      anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
-      textFormat: Text.PlainText
-      text: sectionHeader.note
-      color: Qt.darker(root.barForeground, 1.5)
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-    }
+    spacing: Style.space(12)
   }
 
   KeyboardPanel {
@@ -113,365 +133,377 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    contentWidth: fittedContentWidth(Style.space(600))
+    // contentWidth is the card's, padding included: add it so the content
+    // itself is 600 wide. The card's horizontal inset equals its vertical one.
+    contentWidth: fittedContentWidth(Style.space(600) + verticalContentInset)
     contentHeight: fittedContentHeight(keyboardPanel.loadedContentHeight)
     focusTarget: keyboardPanel.loadedContent
 
     // Built the first time the panel opens, and kept after that.
     content: PanelKeyCatcher {
       anchors.fill: parent
-      implicitHeight: header.height + Style.spacing.xl + contentColumn.implicitHeight
+      implicitHeight: layout.implicitHeight
       onCloseRequested: root.close()
-
-      // Pinned outside the scroll area so the window choice stays visible.
-      Item {
-        id: header
-        anchors.top: parent.top
-        anchors.left: parent.left
-        anchors.right: parent.right
-        height: Math.max(titleText.implicitHeight, windowButtons.implicitHeight)
-
-        Text {
-          id: titleText
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          textFormat: Text.PlainText
-          text: "Adoption Tracker"
-          color: root.barForeground
-          font.family: root.fontFamily
-          font.bold: true
-          font.pixelSize: Style.font.subtitle
-        }
-
-        ButtonGroup {
-          id: windowButtons
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.spacing.sm
-          options: Fmt.windowOptions()
-          value: root.backend.window
-          foreground: root.barForeground
-          fontFamily: root.fontFamily
-          fontSize: Style.font.bodySmall
-          focusable: false
-          onChanged: function(value) { root.windowSelected(value) }
-        }
+      onTabRequested: function(direction) { root.cycleTab(direction) }
+      onMoveRequested: function(dx, dy) {
+        if (dx !== 0) root.cycleTab(dx)
+        else if (root.shownTab === "layers" && !root.diagnosticsOpen) layersBody.cycle(dy)
+        else root.windowSelected(Fmt.cycleWindow(root.backend.window, dy))
+      }
+      onTextKey: function(text) {
+        var at = "1234".indexOf(text)
+        if (at >= 0 && at < root.tabs.length) root.selectTab(root.tabs[at])
       }
 
-      // The body scrolls: with every section shown it can be taller than
-      // the screen, and KeyboardPanel clips at that point.
-      Flickable {
-        id: body
-        anchors.top: header.bottom
-        anchors.topMargin: Style.spacing.xl
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        contentWidth: width
-        contentHeight: contentColumn.implicitHeight
-        boundsBehavior: Flickable.StopAtBounds
-        clip: true
+      Column {
+        id: layout
+        width: parent.width
+        spacing: Style.space(14)
 
-        Column {
-          id: contentColumn
-          width: body.width
-          spacing: Style.spacing.xl
+        Item {
+          id: header
+          width: parent.width
+          height: Math.max(Style.space(28), titleText.implicitHeight, windowButtons.implicitHeight)
 
-          StatusBanner {
-            width: parent.width
-            status: root.status
-            inputHealth: root.backend.lastStats ? root.backend.lastStats.input_health : null
-            inSpan: root.view.window.inSpan
-            foreground: root.barForeground
-            fontFamily: root.fontFamily
+          PanelText {
+            id: titleText
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            tokens: theme
+            text: "Adoption Tracker"
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
           }
 
-          // Adoption
-          Column {
-            width: parent.width
-            visible: root.hasData
-            spacing: Style.spacing.lg
+          ButtonGroup {
+            id: windowButtons
+            visible: !root.layoutHeader
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.spacing.sm
+            options: Fmt.windowOptions()
+            value: root.backend.window
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            focusable: false
+            onChanged: function(value) { root.windowSelected(value) }
+          }
 
-            SectionHeader {
-              text: "ADOPTION · " + root.view.window.title.toUpperCase()
-              note: root.view.since !== "" ? "since " + root.view.since : ""
-            }
+          // On Layers the window does not apply: the layout file and its age.
+          Row {
+            visible: root.layoutHeader
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
 
-            Row {
-              id: tiles
-              width: parent.width
-              spacing: Style.spacing.lg
-              readonly property real tileWidth: (width - spacing) / 2
-              readonly property real tileHeight: Math.max(navTile.implicitHeight,
-                                                          launchTile.implicitHeight)
-
-              StatTile {
-                id: navTile
-                width: tiles.tileWidth
-                height: tiles.tileHeight
-                label: "Keyboard navigation"
-                value: root.view.nav.value
-                delta: root.view.nav.delta
-                caption: root.view.nav.caption
-                foreground: root.barForeground
-                fontFamily: root.fontFamily
-              }
-
-              StatTile {
-                id: launchTile
-                width: tiles.tileWidth
-                height: tiles.tileHeight
-                label: "Keybind launches"
-                value: root.view.launch.value
-                delta: root.view.launch.delta
-                caption: root.view.launch.caption
-                foreground: root.barForeground
-                fontFamily: root.fontFamily
-              }
-            }
-
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
-              text: root.view.cheatsheet
-              wrapMode: Text.WordWrap
-              color: Qt.darker(root.barForeground, 1.2)
-              font.family: root.fontFamily
+            PanelText {
+              tokens: theme
+              text: Fmt.GLYPH.keyboard
+              color: theme.dim
               font.pixelSize: Style.font.bodySmall
             }
 
-            TrendBars {
+            PanelText {
+              tokens: theme
+              text: root.keymapView.file + " · day " + Fmt.layoutDay(root.keymapView.generated, new Date())
+              color: theme.secondary
+            }
+          }
+        }
+
+        Row {
+          id: tileRow
+          width: parent.width
+          spacing: Style.space(8)
+          readonly property real tileWidth: (width - spacing * (root.tiles.length - 1)) / root.tiles.length
+
+          TabTile {
+            width: tileRow.tileWidth
+            tokens: theme
+            tile: root.tiles[0]
+            selected: !root.diagnosticsOpen && root.shownTab === "habits"
+            onClicked: root.selectTab("habits")
+          }
+
+          TabTile {
+            width: tileRow.tileWidth
+            tokens: theme
+            tile: root.tiles[1]
+            selected: !root.diagnosticsOpen && root.shownTab === "typing"
+            onClicked: root.selectTab("typing")
+          }
+
+          TabTile {
+            width: tileRow.tileWidth
+            tokens: theme
+            tile: root.tiles[2]
+            selected: !root.diagnosticsOpen && root.shownTab === "keys"
+            onClicked: root.selectTab("keys")
+          }
+
+          TabTile {
+            visible: root.tiles.length > 3
+            width: tileRow.tileWidth
+            tokens: theme
+            tile: root.tiles[root.tiles.length - 1]
+            selected: !root.diagnosticsOpen && root.shownTab === "layers"
+            onClicked: root.selectTab("layers")
+          }
+        }
+
+        // The selected tab, as tall as its content. KeyboardPanel caps the
+        // card at the screen's height.
+        Item {
+          id: body
+          width: parent.width
+          height: shown ? shown.implicitHeight : 0
+          readonly property Item shown: root.diagnosticsOpen ? diagnosticsBody
+            : root.shownTab === "typing" ? typingBody
+            : root.shownTab === "keys" ? keysBody
+            : root.shownTab === "layers" ? layersPage
+            : habitsBody
+
+          Body {
+            id: habitsBody
+            visible: body.shown === habitsBody
+
+            StatusBanner {
               width: parent.width
-              animated: root.opened
-              bars: root.trendBars
-              title: "Keyboard navigation share by day · last " + root.historyDays + " days"
-              oldestLabel: root.oldestDay
+              status: root.status
+              inputHealth: root.backend.lastStats ? root.backend.lastStats.input_health : null
+              inSpan: root.view.window.inSpan
               foreground: root.barForeground
               fontFamily: root.fontFamily
             }
-          }
 
-          PanelSeparator {
-            visible: root.hasData
-            foreground: root.barForeground
-          }
-
-          // Typing
-          Column {
-            width: parent.width
-            visible: root.hasData
-            spacing: Style.spacing.lg
-
-            SectionHeader {
-              text: "TYPING · " + root.view.window.title.toUpperCase()
-            }
-
-            Row {
-              id: typingRow
+            HabitsTab {
               width: parent.width
-              spacing: Style.spacing.lg
-
-              StatTile {
-                id: wpmTile
-                width: (typingRow.width - typingRow.spacing) / 2
-                label: "Average speed, WPM"
-                value: root.view.typing.value
-                delta: root.view.typing.delta
-                caption: root.view.typing.caption
-                foreground: root.barForeground
-                fontFamily: root.fontFamily
-              }
-
-              Column {
-                width: (typingRow.width - typingRow.spacing) / 2
-                spacing: Style.spacing.sm
-
-                Text {
-                  id: sparkTitle
-                  width: parent.width
-                  textFormat: Text.PlainText
-                  text: "Daily average · last " + root.historyDays + " days"
-                  elide: Text.ElideRight
-                  color: Qt.darker(root.barForeground, 1.3)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-
-                Sparkline {
-                  id: sparkChart
-                  width: parent.width
-                  height: Math.max(sparkChart.implicitHeight,
-                                   wpmTile.height - sparkTitle.implicitHeight
-                                   - sparkCaption.implicitHeight - 2 * parent.spacing)
-                  visible: sparkChart.hasLine
-                  chart: root.spark
-                  foreground: root.barForeground
-                  fontFamily: root.fontFamily
-                }
-
-                Text {
-                  id: sparkCaption
-                  width: parent.width
-                  textFormat: Text.PlainText
-                  text: root.spark.points.length > 0
-                    ? "low " + Math.round(root.spark.low) + " · high " + Math.round(root.spark.high) + " WPM"
-                    : "Needs two days of typing"
-                  elide: Text.ElideRight
-                  color: Qt.darker(root.barForeground, 1.5)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-              }
+              visible: root.status === "ready"
+              tokens: theme
+              view: root.view
+              trend: root.trend
             }
           }
 
-          PanelSeparator {
-            visible: root.hasKeys
-            foreground: root.barForeground
-          }
+          Body {
+            id: typingBody
+            visible: body.shown === typingBody
 
-          // Keys
-          Column {
-            width: parent.width
-            visible: root.hasKeys
-            spacing: Style.spacing.lg
-
-            SectionHeader {
-              text: "KEYS · " + root.view.window.title.toUpperCase()
-              note: root.keyView.layoutName
-            }
-
-            KeyHeatmap {
+            StatusBanner {
               width: parent.width
+              status: root.status
+              inputHealth: root.backend.lastStats ? root.backend.lastStats.input_health : null
+              inSpan: root.view.window.inSpan
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+            }
+
+            TypingTab {
+              width: parent.width
+              visible: root.status === "ready"
+              tokens: theme
+              view: root.view
+              spark: root.spark
+              best: root.best
+            }
+          }
+
+          Body {
+            id: keysBody
+            visible: body.shown === keysBody
+
+            readonly property bool banner: root.status === "offline" || root.status === "blocked"
+              || (root.status === "empty" && !root.hasKeys && !root.keysPending)
+
+            StatusBanner {
+              width: parent.width
+              visible: keysBody.banner
+              status: root.status
+              inputHealth: root.backend.lastStats ? root.backend.lastStats.input_health : null
+              inSpan: root.view.window.inSpan
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+            }
+
+            KeysTab {
+              width: parent.width
+              visible: !keysBody.banner && root.status !== "loading"
+              tokens: theme
               view: root.keyView
-              filters: Fmt.KEY_FILTERS
-              filter: root.keyFilter
+              headline: root.keyHeadline
               deviceOptions: root.keyDeviceOptions
               device: root.keyDevice
-              caption: Fmt.formatKeyTotal(root.keyView.total, root.keyFilter,
-                                          Commons.I18n.formatNumber)
-              foreground: root.barForeground
-              fontFamily: root.fontFamily
+              filter: root.keyFilter
+              split: root.keyboardSplit
               onFilterSelected: function(value) { root.keyFilter = value }
               onDeviceSelected: function(value) { root.keyDevice = value }
             }
           }
 
-          PanelSeparator {
-            visible: layersSection.visible
-            foreground: root.barForeground
-          }
+          Body {
+            id: layersPage
+            visible: body.shown === layersPage
 
-          // Layer cheat sheet, from the configured Vial layout.
-          Column {
-            id: layersSection
-            width: parent.width
-            visible: root.backend.connected && root.vialLayout !== ""
-            spacing: Style.spacing.lg
-
-            Button {
+            StatusBanner {
               width: parent.width
-              leftAlign: true
-              text: "Corne layers"
-              iconText: root.layersOpen ? Fmt.GLYPH.expand : Fmt.GLYPH.collapse
-              iconSize: Style.font.bodySmall
+              visible: root.status === "offline"
+              status: root.status
               foreground: root.barForeground
               fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: root.layersOpen = !root.layersOpen
             }
 
             CorneLayers {
+              id: layersBody
               width: parent.width
-              visible: root.layersOpen
+              visible: root.backend.connected
+              tokens: theme
               view: root.keymapView
               error: root.backend.lastKeymapError
-              foreground: root.barForeground
-              fontFamily: root.fontFamily
+              path: root.vialLayout
             }
           }
 
-          PanelSeparator {
-            visible: records.visible
-            foreground: root.barForeground
-          }
+          Body {
+            id: diagnosticsBody
+            visible: body.shown === diagnosticsBody
 
-          // Personal bests
-          Column {
-            id: records
-            width: parent.width
-            visible: root.backend.connected && root.recordCards.length > 0
-            spacing: Style.spacing.lg
-
-            SectionHeader {
-              text: "PERSONAL BESTS"
+            PanelText {
+              tokens: theme
+              text: "DIAGNOSTICS"
+              color: theme.dim
+              font.letterSpacing: Style.space(1)
             }
 
-            RecordsList {
+            BorderSurface {
               width: parent.width
-              cards: root.recordCards
-              foreground: root.barForeground
-              fontFamily: root.fontFamily
+              height: healthColumn.implicitHeight + 2 * Style.space(14)
+              radius: Style.cornerRadius
+              color: theme.fill
+
+              Column {
+                id: healthColumn
+                x: Style.space(16)
+                y: Style.space(14)
+                width: parent.width - 2 * x
+                spacing: Style.space(6)
+
+                PanelText {
+                  tokens: theme
+                  text: "INPUT HEALTH"
+                  color: theme.dim
+                  font.letterSpacing: Style.space(1)
+                }
+
+                HealthRow { label: "Keyboards"; value: root.health.keyboards }
+                HealthRow { label: "Devices readable"; value: root.health.readable }
+                HealthRow { label: "Devices blocked"; value: root.health.blocked }
+                HealthRow { label: "Mouse weight"; value: root.health.mouseWeight }
+                HealthRow { label: "Navigation counted since"; value: root.health.since }
+              }
+            }
+
+            BorderSurface {
+              width: parent.width
+              height: audit.implicitHeight + 2 * Style.space(14)
+              radius: Style.cornerRadius
+              color: theme.fill
+
+              AuditLogSection {
+                id: audit
+                x: Style.space(16)
+                y: Style.space(14)
+                width: parent.width - 2 * x
+                loggingEnabled: root.backend.loggingEnabled
+                lines: root.backend.lastLog
+                totalLines: root.backend.lastLogTotal
+                foreground: root.barForeground
+                fontFamily: root.fontFamily
+                onToggleRequested: root.backend.setLogging(!root.backend.loggingEnabled)
+                onRefreshRequested: root.backend.requestLog(root.auditLogLimit)
+              }
             }
           }
+        }
 
-          PanelSeparator {
+        PanelSeparator {
+          foreground: root.barForeground
+        }
+
+        Item {
+          width: parent.width
+          height: Math.max(footerText.implicitHeight, diagnosticsButton.implicitHeight)
+
+          Rectangle {
+            id: footerDot
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(8)
+            height: width
+            radius: width / 2
+            color: theme.tone(root.footer.tone === "neutral" ? "none" : root.footer.tone)
+          }
+
+          PanelText {
+            id: footerText
+            anchors.left: footerDot.right
+            anchors.leftMargin: Style.space(8)
+            anchors.right: diagnosticsButton.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            tokens: theme
+            text: root.footer.text
+            elide: Text.ElideRight
+            color: theme.secondary
+          }
+
+          Button {
+            id: diagnosticsButton
             visible: root.backend.connected
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.diagnosticsOpen ? Fmt.GLYPH.back + " Back to " + root.tabNames[root.shownTab]
+              : "Diagnostics " + Fmt.GLYPH.next
+            bordered: true
             foreground: root.barForeground
-          }
-
-          // Diagnostics, collapsed by default.
-          Column {
-            width: parent.width
-            visible: root.backend.connected
-            spacing: Style.spacing.lg
-
-            Button {
-              width: parent.width
-              leftAlign: true
-              text: "Diagnostics"
-              iconText: root.diagnosticsOpen ? Fmt.GLYPH.expand : Fmt.GLYPH.collapse
-              iconSize: Style.font.bodySmall
-              foreground: root.barForeground
-              fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: root.diagnosticsOpen = !root.diagnosticsOpen
-            }
-
-            Text {
-              width: parent.width
-              visible: root.diagnosticsOpen
-              textFormat: Text.PlainText
-              text: Fmt.inputHealthLine(root.backend.lastStats ? root.backend.lastStats.input_health : null,
-                                        Commons.I18n.formatNumber)
-              wrapMode: Text.WordWrap
-              color: Qt.darker(root.barForeground, 1.3)
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-            }
-
-            AuditLogSection {
-              width: parent.width
-              visible: root.diagnosticsOpen
-              loggingEnabled: root.backend.loggingEnabled
-              lines: root.backend.lastLog
-              totalLines: root.backend.lastLogTotal
-              foreground: root.barForeground
-              fontFamily: root.fontFamily
-              onToggleRequested: root.backend.setLogging(!root.backend.loggingEnabled)
-              onRefreshRequested: root.backend.requestLog(root.auditLogLimit)
-            }
+            fontFamily: root.fontFamily
+            fontSize: Style.font.caption
+            horizontalPadding: Style.spacing.lg
+            verticalPadding: Style.spacing.xs
+            onClicked: root.diagnosticsOpen = !root.diagnosticsOpen
           }
         }
       }
     }
   }
 
-  // Re-read the layout while the cheat sheet is on screen, so a layout saved
+  component HealthRow: Row {
+    property string label: ""
+    property string value: ""
+    spacing: 0
+
+    PanelText {
+      width: Style.space(200)
+      tokens: theme
+      text: parent.label
+      color: theme.secondary
+      font.pixelSize: Style.font.bodySmall
+    }
+
+    PanelText {
+      tokens: theme
+      text: parent.value
+      font.pixelSize: Style.font.bodySmall
+    }
+  }
+
+  readonly property int auditLogLimit: 120
+
+  // Re-read the layout while the Layers tab is on screen, so a layout saved
   // from Vial shows up within one tick. The first tick is the fetch.
   Timer {
     interval: 10000
-    running: root.opened && root.layersOpen && root.backend.connected && root.vialLayout !== ""
+    running: root.opened && root.shownTab === "layers" && !root.diagnosticsOpen
+             && root.backend.connected && root.vialLayout !== ""
     repeat: true
     triggeredOnStart: true
     onTriggered: root.backend.requestKeymap(root.vialLayout)

@@ -1,108 +1,185 @@
 import QtQuick
 import qs.Commons
-import qs.Commons as Commons
 
-// Daily WPM line on a fixed zero floor. `chart` is StatsFormat.sparkline():
-// {points: [{x, y: 0..1|null}], low, high, ceiling}. A null y is a day with
-// no typing and breaks the line. The scale's ends are labelled on the right.
+// Daily WPM on a fixed zero floor, the window's average as a dashed guide,
+// and the bursts of each day as bars under the same day slots. `chart` is
+// StatsFormat.sparkline(): {points: [{x, y: 0..1|null}], bursts: [{x, h}],
+// ceiling, first}. A null y is a day with no typing and breaks the line.
 Item {
   id: root
 
+  required property Tokens tokens
   property var chart: null
-  property color lineColor: Commons.Color.accent
-  property color foreground: Commons.Color.foreground
-  property string fontFamily: Style.font.family
-  property int strokeWidth: Style.space(2)
-  property int dotRadius: Style.space(3)
+  property var average: null
 
   readonly property var points: chart ? chart.points : []
   readonly property bool hasLine: !!points && points.length >= 2
+  readonly property int axisRoom: Style.space(26)
+  readonly property int plotTop: Style.space(8)
+  readonly property int plotHeight: Style.space(110)
+  readonly property int burstsTop: plotTop + plotHeight + Style.space(8)
+  readonly property int burstsHeight: Style.space(20)
+  readonly property real plotWidth: width - axisRoom
+  readonly property bool hasAverage: hasLine && average !== null && average !== undefined
+                                     && chart.ceiling > 0
+  readonly property real averageY: hasAverage
+    ? plotTop + plotHeight * (1 - Math.min(1, average / chart.ceiling)) : 0
 
-  implicitHeight: Style.space(56)
+  implicitHeight: Style.space(160)
 
-  Text {
-    id: ceilingLabel
-    anchors.right: parent.right
-    anchors.top: parent.top
-    textFormat: Text.PlainText
-    text: root.chart ? String(root.chart.ceiling) : ""
-    color: Qt.darker(root.foreground, 1.6)
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.caption
-  }
-
-  Text {
-    anchors.right: parent.right
-    anchors.bottom: parent.bottom
-    textFormat: Text.PlainText
-    text: "0"
-    color: Qt.darker(root.foreground, 1.6)
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.caption
-  }
-
-  Rectangle {
-    anchors.left: parent.left
-    anchors.right: canvas.right
-    anchors.bottom: canvas.bottom
-    height: Math.max(1, Style.space(1))
-    color: Util.alpha(root.foreground, 0.25)
-  }
+  onChartChanged: canvas.requestPaint()
+  onAverageChanged: canvas.requestPaint()
 
   Canvas {
     id: canvas
-    anchors.left: parent.left
-    anchors.right: ceilingLabel.left
-    anchors.rightMargin: Style.spacing.sm
-    anchors.top: parent.top
-    anchors.bottom: parent.bottom
-    anchors.topMargin: Math.round(ceilingLabel.implicitHeight / 2)
-    anchors.bottomMargin: Math.round(ceilingLabel.implicitHeight / 2)
+    anchors.fill: parent
 
     onWidthChanged: requestPaint()
     onHeightChanged: requestPaint()
 
-    Connections {
-      target: root
-      function onPointsChanged() { canvas.requestPaint() }
-      function onLineColorChanged() { canvas.requestPaint() }
-    }
-
     onPaint: {
       var ctx = getContext("2d")
       ctx.reset()
-      var series = root.points
       if (!root.hasLine) return
+      var t = root.tokens
+      var pw = root.plotWidth
+      var top = root.plotTop
+      var ph = root.plotHeight
+      var slot = pw / root.points.length
+      function px(pt) { return pt.x * pw }
+      function py(pt) { return top + ph * (1 - pt.y) }
+      function rgba(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
 
-      var pad = root.dotRadius
-      var w = width - 2 * pad
-      var h = height
-      function px(pt) { return pad + pt.x * w }
-      function py(pt) { return h * (1 - pt.y) }
+      ctx.fillStyle = rgba(t.foreground, 0.25)
+      ctx.fillRect(0, top + ph, pw, 1)
+      ctx.fillStyle = rgba(t.foreground, 0.08)
+      ctx.fillRect(0, top, pw, 1)
 
-      ctx.lineWidth = root.strokeWidth
-      ctx.strokeStyle = root.lineColor
-      ctx.lineCap = "round"
-      ctx.lineJoin = "round"
-      ctx.beginPath()
-      var started = false
-      for (let i = 0; i < series.length; i++) {
-        const pt = series[i]
-        if (pt.y === null || pt.y === undefined) { started = false; continue }
-        if (started) ctx.lineTo(px(pt), py(pt))
-        else { ctx.moveTo(px(pt), py(pt)); started = true }
+      if (root.hasAverage) {
+        ctx.fillStyle = rgba(t.foreground, 0.5)
+        for (var d = 0; d < pw; d += 6) ctx.fillRect(d, Math.round(root.averageY), Math.min(3, pw - d), 1)
       }
-      ctx.stroke()
 
-      for (let j = series.length - 1; j >= 0; j--) {
-        const last = series[j]
-        if (last.y === null || last.y === undefined) continue
+      // Runs of typed days: a gradient under each, then the line.
+      var runs = [], run = []
+      for (var i = 0; i < root.points.length; i++) {
+        var p = root.points[i]
+        if (p.y === null || p.y === undefined) {
+          if (run.length) runs.push(run)
+          run = []
+        } else {
+          run.push(p)
+        }
+      }
+      if (run.length) runs.push(run)
+
+      var gradient = ctx.createLinearGradient(0, top, 0, top + ph)
+      gradient.addColorStop(0, rgba(t.signal, 0.28))
+      gradient.addColorStop(1, rgba(t.signal, 0))
+      for (var r = 0; r < runs.length; r++) {
+        var line = runs[r]
         ctx.beginPath()
-        ctx.arc(px(last), py(last), root.dotRadius, 0, Math.PI * 2)
-        ctx.fillStyle = root.lineColor
+        ctx.moveTo(px(line[0]), top + ph)
+        for (var a = 0; a < line.length; a++) ctx.lineTo(px(line[a]), py(line[a]))
+        ctx.lineTo(px(line[line.length - 1]), top + ph)
+        ctx.closePath()
+        ctx.fillStyle = gradient
         ctx.fill()
-        break
+
+        ctx.beginPath()
+        ctx.lineWidth = Style.space(2)
+        ctx.strokeStyle = t.signal
+        ctx.lineJoin = "round"
+        ctx.lineCap = "round"
+        ctx.moveTo(px(line[0]), py(line[0]))
+        for (var b = 1; b < line.length; b++) ctx.lineTo(px(line[b]), py(line[b]))
+        ctx.stroke()
+
+        for (var c = 0; c < line.length; c++) {
+          ctx.beginPath()
+          ctx.arc(px(line[c]), py(line[c]), Style.spaceReal(2.2), 0, Math.PI * 2)
+          ctx.fillStyle = t.card
+          ctx.fill()
+          ctx.lineWidth = Style.spaceReal(1.5)
+          ctx.stroke()
+        }
+      }
+      var lastRun = runs[runs.length - 1]
+      var last = lastRun[lastRun.length - 1]
+      ctx.beginPath()
+      ctx.arc(px(last), py(last), Style.space(4), 0, Math.PI * 2)
+      ctx.fillStyle = t.signal
+      ctx.fill()
+
+      var bursts = root.chart.bursts
+      for (var s = 0; s < bursts.length; s++) {
+        var h = bursts[s].h > 0 ? Math.max(2, root.burstsHeight * bursts[s].h) : 1
+        ctx.fillStyle = rgba(t.neutral, bursts[s].h > 0 ? 0.75 : 0.3)
+        ctx.fillRect(bursts[s].x * pw - slot / 2 + 3, root.burstsTop + root.burstsHeight - h,
+                     Math.max(1, slot - 6), h)
       }
     }
+  }
+
+  PanelText {
+    visible: root.hasLine
+    anchors.right: parent.right
+    y: root.plotTop - Math.round(implicitHeight / 2)
+    tokens: root.tokens
+    text: root.chart ? String(root.chart.ceiling) : ""
+    color: root.tokens.secondary
+  }
+
+  PanelText {
+    visible: root.hasLine
+    anchors.right: parent.right
+    y: root.plotTop + root.plotHeight - Math.round(implicitHeight / 2)
+    tokens: root.tokens
+    text: "0"
+    color: root.tokens.secondary
+  }
+
+  PanelText {
+    visible: root.hasAverage
+    anchors.right: parent.right
+    y: Math.round(root.averageY - implicitHeight / 2)
+    tokens: root.tokens
+    text: root.hasAverage ? String(Math.round(root.average)) : ""
+  }
+
+  Item {
+    visible: root.hasLine
+    width: root.plotWidth
+    anchors.bottom: parent.bottom
+    height: firstDay.implicitHeight
+
+    PanelText {
+      id: firstDay
+      tokens: root.tokens
+      text: root.chart ? root.chart.first : ""
+      color: root.tokens.secondary
+    }
+
+    PanelText {
+      anchors.horizontalCenter: parent.horizontalCenter
+      tokens: root.tokens
+      text: "bars = bursts per day"
+      color: root.tokens.secondary
+    }
+
+    PanelText {
+      anchors.right: parent.right
+      tokens: root.tokens
+      text: "today"
+      color: root.tokens.secondary
+    }
+  }
+
+  PanelText {
+    visible: !root.hasLine
+    anchors.centerIn: parent
+    tokens: root.tokens
+    text: "Needs two days of typing"
+    color: root.tokens.secondary
   }
 }

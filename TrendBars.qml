@@ -1,139 +1,171 @@
 import QtQuick
 import qs.Commons
-import qs.Commons as Commons
 
-// Per-day keyboard share, one bar per day, with a line at 50%.
-//
-// `bars` is [{day, absent, frac}] from StatsFormat.trendBars. An absent day
-// predates the navigation series and draws nothing. A null frac is a day
-// with no attributed switches: a short flat tick, so "no data" never reads
-// as "0% keyboard".
+// The keyboard share by day since navigation started being counted, a
+// dashed 50% guide, and under each day the SUPER+K cheatsheet opens.
+// `trend` is StatsFormat.trendView(): {days, title, note}. A day with no
+// attributed switches draws a flat stub, so "no data" never reads as 0%.
 Column {
   id: root
 
-  property var bars: []
-  property string title: ""
-  property string oldestLabel: ""
-  property string newestLabel: "today"
-  property color foreground: Commons.Color.foreground
-  property string fontFamily: Style.font.family
-  property int barHeight: Style.space(36)
-  property bool animated: true
+  required property Tokens tokens
+  property var trend: ({ days: [], title: "", note: "" })
 
-  spacing: Style.spacing.sm
-  visible: !!bars && bars.length > 0
+  readonly property var days: trend.days
+  readonly property real slot: days.length > 0 ? width / days.length : 0
+  readonly property int barWidth: Math.max(Style.space(4), Math.min(Style.space(44), slot - Style.space(10)))
+  readonly property int plotHeight: Style.space(96)
+  readonly property int headroom: Style.space(14)
+  readonly property int markerRow: Style.space(24)
 
-  Text {
-    width: parent.width
-    textFormat: Text.PlainText
-    text: root.title
-    elide: Text.ElideRight
-    color: Qt.darker(root.foreground, 1.3)
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.caption
-  }
+  spacing: Style.spacing.lg
+  visible: days.length > 0
 
   Item {
     width: parent.width
-    height: root.barHeight
+    height: title.implicitHeight
 
-    Row {
-      id: barRow
-      anchors.fill: parent
-      spacing: Style.spacing.sm
+    PanelText {
+      id: title
+      tokens: root.tokens
+      text: root.trend.title
+      color: root.tokens.dim
+      font.letterSpacing: Style.space(1)
+    }
 
-      readonly property int slotWidth: {
-        var count = root.bars ? root.bars.length : 0
-        if (count <= 0) return 0
-        return Math.max(Style.space(4), Math.floor((width - spacing * (count - 1)) / count))
-      }
+    PanelText {
+      anchors.right: parent.right
+      tokens: root.tokens
+      text: root.trend.note
+      color: root.tokens.secondary
+    }
+  }
 
-      Repeater {
-        model: root.bars
+  Item {
+    id: chart
+    width: parent.width
+    height: root.headroom + root.plotHeight + root.markerRow + dayLabel.implicitHeight
+
+    readonly property real floor: root.headroom + root.plotHeight
+
+    DashedRule {
+      width: parent.width
+      y: Math.round(root.headroom + root.plotHeight / 2)
+      color: Util.alpha(root.tokens.foreground, 0.55)
+    }
+
+    PanelText {
+      anchors.right: parent.right
+      y: Math.round(root.headroom + root.plotHeight / 2) - implicitHeight
+      tokens: root.tokens
+      text: "50%"
+      color: root.tokens.secondary
+    }
+
+    Rectangle {
+      width: parent.width
+      y: chart.floor
+      height: Math.max(1, Style.space(1))
+      color: Util.alpha(root.tokens.foreground, 0.25)
+    }
+
+    Repeater {
+      model: root.days
+
+      Item {
+        id: dayItem
+        required property var modelData
+        required property int index
+
+        readonly property bool hasShare: modelData.frac !== null && modelData.frac !== undefined
+        readonly property int barHeight: hasShare
+          ? Math.max(Style.space(2), Math.round(root.plotHeight * modelData.frac)) : Style.space(2)
+        readonly property int opens: modelData.cheatsheet
+        readonly property real radiusPx: Math.min(Style.space(9), Style.space(4) + Style.spaceReal(1.6) * opens)
+
+        x: index * root.slot
+        width: root.slot
+        height: chart.height
 
         Rectangle {
-          id: slot
-          required property var modelData
-
-          readonly property bool hasShare: modelData.frac !== null && modelData.frac !== undefined
-
-          width: barRow.slotWidth
-          height: barRow.height
+          x: Math.round((parent.width - root.barWidth) / 2)
+          y: chart.floor - dayItem.barHeight
+          width: root.barWidth
+          height: dayItem.barHeight
           radius: Style.space(2)
-          color: modelData.absent ? "transparent" : Style.normalFill
-          clip: true
+          color: !dayItem.hasShare ? Util.alpha(root.tokens.neutral, 0.5)
+            : dayItem.modelData.low ? root.tokens.caution : root.tokens.signal
+        }
 
-          Rectangle {
-            visible: !slot.modelData.absent && !slot.hasShare
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: Style.space(2)
-            width: parent.width - Style.space(4)
-            height: Style.space(2)
-            radius: height / 2
-            color: Util.alpha(root.foreground, 0.3)
-          }
+        PanelText {
+          anchors.horizontalCenter: parent.horizontalCenter
+          y: chart.floor - dayItem.barHeight - implicitHeight - Style.space(2)
+          tokens: root.tokens
+          text: dayItem.modelData.value
+        }
 
-          Rectangle {
-            visible: slot.hasShare
-            anchors.fill: parent
-            color: Util.alpha(root.foreground, 0.1)
-          }
+        Rectangle {
+          anchors.horizontalCenter: parent.horizontalCenter
+          y: Math.round(chart.floor + root.markerRow / 2 - height / 2)
+          width: dayItem.opens > 0 ? 2 * dayItem.radiusPx : Style.spaceReal(3.2)
+          height: width
+          radius: width / 2
+          color: dayItem.opens > 0 ? root.tokens.caution : root.tokens.neutral
 
-          Rectangle {
-            visible: slot.hasShare
-            anchors.bottom: parent.bottom
-            width: parent.width
-            height: slot.height * (slot.modelData.frac || 0)
-            color: Commons.Color.accent
-            Behavior on height {
-              enabled: root.animated
-              NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
-            }
+          PanelText {
+            anchors.centerIn: parent
+            visible: dayItem.opens > 0
+            tokens: root.tokens
+            text: String(dayItem.opens)
+            color: root.tokens.onFill(root.tokens.caution)
+            font.bold: true
           }
+        }
+
+        PanelText {
+          anchors.horizontalCenter: parent.horizontalCenter
+          y: chart.floor + root.markerRow
+          tokens: root.tokens
+          text: dayItem.modelData.label
+          color: root.tokens.secondary
         }
       }
     }
 
-    // 50% guide, drawn over the bars.
-    Rectangle {
-      width: parent.width
-      height: Math.max(1, Style.space(1))
-      y: Math.round(parent.height / 2 - height / 2)
-      color: Util.alpha(root.foreground, 0.55)
+    // Sizes the label row; never shown.
+    PanelText {
+      id: dayLabel
+      visible: false
+      tokens: root.tokens
+      text: "today"
     }
   }
 
-  Item {
-    width: parent.width
-    height: oldest.implicitHeight
+  Row {
+    spacing: Style.space(14)
 
-    Text {
-      id: oldest
-      anchors.left: parent.left
-      textFormat: Text.PlainText
-      text: root.oldestLabel
-      color: Qt.darker(root.foreground, 1.5)
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
+    PanelText {
+      tokens: root.tokens
+      text: "dashed line = 50% keyboard"
+      color: root.tokens.secondary
     }
 
-    Text {
-      anchors.horizontalCenter: parent.horizontalCenter
-      textFormat: Text.PlainText
-      text: "line = 50% keyboard"
-      color: Qt.darker(root.foreground, 1.5)
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-    }
+    Row {
+      spacing: Style.space(4)
 
-    Text {
-      anchors.right: parent.right
-      textFormat: Text.PlainText
-      text: root.newestLabel
-      color: Qt.darker(root.foreground, 1.5)
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
+      Rectangle {
+        anchors.verticalCenter: parent.verticalCenter
+        width: Style.space(7)
+        height: width
+        radius: width / 2
+        color: root.tokens.caution
+      }
+
+      PanelText {
+        tokens: root.tokens
+        text: "SUPER+K opens that day"
+        color: root.tokens.secondary
+      }
     }
   }
 }

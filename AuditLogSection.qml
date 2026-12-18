@@ -81,9 +81,8 @@ Column {
         model: root.lines
         spacing: Style.spacing.xxs
         clip: true
-        // Non-interactive on purpose: this lives inside the panel's own
-        // Flickable, and two nested flickables fight over the same drag.
-        // The view pins itself to the newest line instead of scrolling.
+        // Non-interactive on purpose: the view pins itself to the newest
+        // line instead of scrolling.
         interactive: false
         reuseItems: true
 

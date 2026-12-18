@@ -30,6 +30,7 @@ Item {
   property var lastRecords: null
   property var lastHistory: null
   property var lastKeyHeatmap: null
+  property int keyHeatmapInFlight: 0
   property var lastKeymap: null
   property string lastKeymapError: ""
   property string lastKeymapText: ""
@@ -134,12 +135,15 @@ Item {
   }
 
   // `device` is a keyboard name from the last answer's `devices`, or empty
-  // for every keyboard. An error leaves lastKeyHeatmap null and the section
-  // hidden.
+  // for every keyboard. An error leaves lastKeyHeatmap null. Every callback
+  // runs exactly once (answer, timeout or disconnect), so the in-flight
+  // count always returns to zero.
   function requestKeyHeatmap(device) {
     var fields = { window: root.window }
     if (device) fields.device = String(device)
+    root.keyHeatmapInFlight++
     sendCommand("key_heatmap", fields, function(ok, result) {
+      root.keyHeatmapInFlight = Math.max(0, root.keyHeatmapInFlight - 1)
       root.lastKeyHeatmap = ok && result ? result : null
     })
   }
